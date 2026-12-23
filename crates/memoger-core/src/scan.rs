@@ -75,11 +75,14 @@ pub fn scan_with(
         .map_err(|e| ScanError::RootUnreadable(io::Error::other(e)))?;
 
     let mut builder = IndexBuilder::new(root.clone(), classifier);
-    let (tx, rx) = mpsc::channel::<(NodeId, PathBuf, io::Result<Vec<RawEntry>>)>();
     let mut cancelled = false;
 
     // The closure runs on this thread; only the spawned reads run on the pool.
     pool.in_place_scope(|scope| {
+        // Bounded, so readers wait when they get ahead of the collector instead of piling
+        // listings up in memory. The receiver lives in this closure: when a cancel returns
+        // from it, waiting readers see the channel close and stop.
+        let (tx, rx) = mpsc::sync_channel::<(NodeId, PathBuf, io::Result<Vec<RawEntry>>)>(1024);
         let read_later = |dir: NodeId, path: PathBuf| {
             let tx = tx.clone();
             scope.spawn(move |_| {
@@ -130,4 +133,38 @@ pub fn scan_with(
     }
     on_progress(&builder.totals(), &root);
     Ok(builder.finish(shared_stores))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::dir;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn cancel_mid_scan_returns_while_readers_wait_to_hand_over() {
+        // Readers are instant and every folder holds 40 more, while the collector is slowed
+        // by its progress callback. So the channel is full and readers are blocked on it
+        // when the cancel arrives; the scan must still return.
+        let calls = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let reader = |path: &Path| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1_500 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            let depth = path.components().count();
+            Ok(if depth < 6 { (0..40).map(|i| dir(&format!("d{i}"), 0)).collect() } else { Vec::new() })
+        };
+        let opts = ScanOptions { progress_every: Duration::ZERO, ..ScanOptions::default() };
+        let result = scan_with(
+            &reader,
+            Path::new(r"C:\fake"),
+            Classifier::new(vec![]),
+            &[],
+            &opts,
+            &cancel,
+            &mut |_, _| std::thread::sleep(Duration::from_millis(1)),
+        );
+        assert!(matches!(result, Err(ScanError::Cancelled)));
+    }
 }

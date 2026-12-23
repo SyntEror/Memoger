@@ -44,7 +44,12 @@ fn clean_location(raw: &str) -> Option<PathBuf> {
     })
 }
 
-/// One Apps zone per program that names a folder of its own. An entry is dropped when its
+/// A program installed under a folder with one of these names is a game.
+const GAME_LIBRARY_FOLDERS: [&str; 8] =
+    ["Games", "XboxGames", "SteamLibrary", "Epic Games", "GOG Games", "Riot Games", "EA Games", "Rockstar Games"];
+
+/// One zone per program that names a folder of its own: Apps, or Games when the folder is
+/// inside a games library. An entry is dropped when its
 /// folder is missing, relative, a drive root, a folder the known-locations table already
 /// describes, or anything inside the Windows folder.
 pub fn program_zones(programs: &[InstalledProgram], env: &Env) -> Vec<Zone> {
@@ -60,10 +65,15 @@ pub fn program_zones(programs: &[InstalledProgram], env: &Env) -> Vec<Zone> {
                 && location.parent().is_some()
                 && !known.contains(&key)
                 && !key.starts_with(&windows);
+            let is_game = location
+                .components()
+                .any(|part| GAME_LIBRARY_FOLDERS.iter().any(|g| part.as_os_str().eq_ignore_ascii_case(g)));
+            let (category, kind) =
+                if is_game { (Category::Games, OwnerKind::Game) } else { (Category::Apps, OwnerKind::Program) };
             specific.then(|| Zone {
                 path: location.clone(),
-                category: Some(Category::Apps),
-                owner: Some(Owner { name: program.name.clone(), kind: OwnerKind::Program, confirmed: true }),
+                category: Some(category),
+                owner: Some(Owner { name: program.name.clone(), kind, confirmed: true }),
                 child_owner: false,
             })
         })
@@ -113,5 +123,26 @@ mod tests {
     fn reading_the_registry_never_fails() {
         // This PC has installed programs; at least one names itself.
         assert!(read_installed_programs().iter().any(|p| !p.name.is_empty()));
+    }
+
+
+    #[test]
+    fn a_program_installed_in_a_games_folder_is_a_game() {
+        let env = Env::fake(r"C:\", r"C:\Users\b");
+        let p = |n: &str, l: &str| InstalledProgram { name: n.into(), install_location: Some(l.into()) };
+        let z = program_zones(
+            &[
+                p("Cyberpunk 2077", r"C:\Games\Cyberpunk 2077"),
+                p("Fortnite", r"D:\epic games\Fortnite"),
+                p("Game Maker", r"C:\Program Files\GamesStudio\Maker"),
+            ],
+            &env,
+        );
+        assert_eq!(z[0].category, Some(Category::Games));
+        assert_eq!(z[0].owner, Some(Owner { name: "Cyberpunk 2077".into(), kind: OwnerKind::Game, confirmed: true }));
+        assert_eq!(z[1].category, Some(Category::Games));
+        // "GamesStudio" merely contains the word; only a whole folder name counts.
+        assert_eq!(z[2].category, Some(Category::Apps));
+        assert_eq!(z[2].owner.as_ref().unwrap().kind, OwnerKind::Program);
     }
 }

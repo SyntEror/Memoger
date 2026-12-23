@@ -8,6 +8,8 @@ use crate::zone::{Env, Owner, OwnerKind, Zone};
 /// Where a row's path starts.
 #[derive(Clone, Copy)]
 enum Base {
+    /// The root of any drive, not only the system drive.
+    AnyDrive,
     Drive,
     Windows,
     /// Every Program Files folder.
@@ -69,6 +71,14 @@ const TABLE: &[Row] = &[
     programs(Local, ""),
     programs(Roaming, ""),
     programs(User, r"AppData\LocalLow"),
+    // Programs installed for this user only, and the data of Store apps: one folder each.
+    programs(Local, "Programs"),
+    programs(Local, "Packages"),
+
+    // A games library kept outside any launcher, and the Xbox app's default install folder.
+    // Each folder inside is one game, by name.
+    Row { base: AnyDrive, sub: "Games", category: Some(Category::Games), owner: None, child_owner: true },
+    Row { base: AnyDrive, sub: "XboxGames", category: Some(Category::Games), owner: None, child_owner: true },
 
     // https://doc.rust-lang.org/cargo/guide/cargo-home.html (bin holds installed programs; registry and git are caches)
     row(User, ".cargo", Development, "Rust (cargo)", Program),
@@ -131,8 +141,10 @@ const TABLE: &[Row] = &[
 /// Every known location on this PC.
 pub fn known_zones(env: &Env) -> Vec<Zone> {
     let mut zones = Vec::with_capacity(TABLE.len() + 1);
+    let any_drive = PathBuf::from("*");
     for row in TABLE {
         let bases: Vec<&PathBuf> = match row.base {
+            AnyDrive => vec![&any_drive],
             Drive => vec![&env.system_drive],
             Windows => vec![&env.windows],
             ProgramFiles => env.program_files.iter().collect(),
@@ -227,5 +239,24 @@ mod tests {
         env.one_drive = Some(r"C:\Users\b\OneDrive".into());
         let z = known_zones(&env);
         assert_eq!(find(&z, r"C:\Users\b\OneDrive").owner.as_ref().unwrap().kind, OwnerKind::You);
+    }
+
+
+    #[test]
+    fn a_games_folder_at_any_drive_root_is_a_games_library() {
+        let c = crate::zone::Classifier::new(known_zones(&Env::fake(r"C:\", r"C:\Users\b")));
+        for path in [r"C:\Games", r"D:\games", r"E:\XboxGames"] {
+            let z = c.zone_at(Path::new(path)).unwrap_or_else(|| panic!("{path} is not a zone"));
+            assert_eq!(z.category, Some(Category::Games));
+            assert!(z.child_owner, "each folder inside is one game");
+        }
+        assert!(c.zone_at(Path::new(r"C:\Users\b\Games")).is_none());
+    }
+
+    #[test]
+    fn per_user_program_and_package_folders_name_their_own_programs() {
+        let z = known_zones(&Env::fake(r"C:\", r"C:\Users\b"));
+        assert!(find(&z, r"C:\Users\b\AppData\Local\Programs").child_owner);
+        assert!(find(&z, r"C:\Users\b\AppData\Local\Packages").child_owner);
     }
 }

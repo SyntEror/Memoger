@@ -117,7 +117,7 @@ struct Ctx {
     top: u32,
     /// A folder here that holds a project marker becomes a project.
     detect_projects: bool,
-    /// Each folder directly inside is its own program, by name.
+    /// Each folder directly inside is its own program (or game), by name.
     child_owner: bool,
     /// This folder is itself a known location, so it is never a project.
     zone_root: bool,
@@ -494,7 +494,10 @@ impl IndexBuilder {
             None => Ctx {
                 category: parent.category,
                 owner: if parent.child_owner {
-                    self.intern(Owner { name: name.to_owned(), kind: OwnerKind::Program, confirmed: false })
+                    // By name only: a folder in a games library is a game, any other a program.
+                    let kind =
+                        if parent.category == Some(Category::Games) { OwnerKind::Game } else { OwnerKind::Program };
+                    self.intern(Owner { name: name.to_owned(), kind, confirmed: false })
                 } else {
                     parent.owner
                 },
@@ -908,5 +911,18 @@ mod tests {
     fn a_node_stays_small() {
         // Millions of these are held in memory at once.
         assert!(std::mem::size_of::<Node>() <= 48);
+    }
+
+
+    #[test]
+    fn folders_in_a_games_library_are_games_by_name() {
+        let mut t = Tree::new(r"C:\", vec![zone(r"C:\Games", Some(Category::Games), None, true)]);
+        t.list(r"C:\", vec![dir("Games", 1)]);
+        t.list(r"C:\Games", vec![dir("Portal", 2)]);
+        t.list(r"C:\Games\Portal", vec![file("data.pak", 3, 9)]);
+        let i = t.finish(&[]);
+        let pak = info(&i, r"C:\Games\Portal\data.pak");
+        assert_eq!(pak.category, Category::Games);
+        assert_eq!(pak.owner, Some(Owner { name: "Portal".into(), kind: OwnerKind::Game, confirmed: false }));
     }
 }
