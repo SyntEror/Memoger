@@ -1,20 +1,21 @@
 //! Reads one directory listing straight from Windows.
 //!
 //! This is the only file in the crate with `unsafe`. It opens the directory once and takes
-//! size on disk, dates and the file id of every entry from the listing itself, so no file is
-//! ever opened (which also keeps OneDrive from downloading anything).
+//! size on disk, dates and the file id of every entry from the listing itself, so files are
+//! not opened (which also keeps OneDrive from downloading anything). The one exception is
+//! [`packed_size`], which asks Windows for the size of a file the listing reports as empty.
 
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, HANDLE, NO_ERROR};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
+    GetCompressedFileSizeW, GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::core::PCWSTR;
 
@@ -111,11 +112,16 @@ pub fn read_dir_raw(dir: &Path) -> io::Result<Vec<RawEntry>> {
                 let link_target = (is_reparse && is_name_surrogate(reparse_tag))
                     .then(|| std::fs::read_link(dir.join(&name)).ok().map(plain))
                     .flatten();
+                let logical_size = info.EndOfFile.max(0) as u64;
+                let mut disk_size = info.AllocationSize.max(0) as u64;
+                if disk_size == 0 && logical_size > LARGEST_RESIDENT && info.FileAttributes & HOLDS_NO_DATA == 0 {
+                    disk_size = packed_size(&dir.join(&name)).unwrap_or(0);
+                }
                 out.push(RawEntry {
                     attributes: info.FileAttributes,
                     reparse_tag,
-                    logical_size: info.EndOfFile.max(0) as u64,
-                    disk_size: info.AllocationSize.max(0) as u64,
+                    logical_size,
+                    disk_size,
                     created_ms: unix_ms(info.CreationTime),
                     modified_ms: unix_ms(info.LastWriteTime),
                     accessed_ms: unix_ms(info.LastAccessTime),
@@ -131,6 +137,28 @@ pub fn read_dir_raw(dir: &Path) -> io::Result<Vec<RawEntry>> {
         }
     }
     Ok(out)
+}
+
+/// A file this small can live inside its own record in the file table and occupy no clusters.
+const LARGEST_RESIDENT: u64 = 4096;
+
+/// Folders, sparse files and cloud files that are not downloaded: zero really means zero.
+/// (DIRECTORY, SPARSE_FILE, OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS.)
+const HOLDS_NO_DATA: u32 = 0x10 | 0x200 | 0x1000 | 0x4_0000 | 0x40_0000;
+
+/// The space a file takes when the listing says none. Files packed by `compact /exe`, which is
+/// what CompactOS and game compressors use, keep their data where the listing does not count
+/// it. Asking does not read the file's contents.
+fn packed_size(file: &Path) -> Option<u64> {
+    let wide = verbatim(file).ok()?;
+    let mut high = 0u32;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string and `high` is valid for the call.
+    let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high)) };
+    // SAFETY: reads the calling thread's last error code.
+    if low == u32::MAX && unsafe { GetLastError() } != NO_ERROR {
+        return None;
+    }
+    Some((u64::from(high) << 32) | u64::from(low))
 }
 
 struct Owned(HANDLE);

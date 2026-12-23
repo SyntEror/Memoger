@@ -56,3 +56,31 @@ fn only_name_surrogates_are_links() {
     assert!(is_name_surrogate(0xA000_000C)); // symlink
     assert!(!is_name_surrogate(0x9000_001A)); // OneDrive folder: a real directory, must be walked
 }
+
+#[test]
+fn a_file_packed_by_compact_exe_counts_what_it_occupies() {
+    // `compact /exe` (what CompactOS and game compressors use) keeps the data in a place the
+    // directory listing reports as zero bytes.
+    let t = tmp();
+    let file = t.path().join("packed.bin");
+    std::fs::write(&file, vec![b'a'; 4 * 1024 * 1024]).unwrap();
+    let packed = std::process::Command::new("compact").args(["/c", "/exe:xpress4k"]).arg(&file).output().unwrap();
+    assert!(packed.status.success(), "compact failed: {}", String::from_utf8_lossy(&packed.stdout));
+    let e = by_name(read_dir_raw(t.path()).unwrap());
+    assert_eq!(e["packed.bin"].logical_size, 4 * 1024 * 1024);
+    let on_disk = e["packed.bin"].disk_size;
+    assert!(on_disk > 0 && on_disk < 4 * 1024 * 1024, "size on disk {on_disk}");
+}
+
+#[test]
+fn an_empty_sparse_file_still_counts_nothing() {
+    let t = tmp();
+    let file = t.path().join("sparse.bin");
+    std::fs::write(&file, b"").unwrap();
+    let ok = |args: &[&str]| std::process::Command::new("fsutil").args(args).arg(&file).output().unwrap().status.success();
+    assert!(ok(&["sparse", "setflag"]));
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(8 * 1024 * 1024).unwrap();
+    let e = by_name(read_dir_raw(t.path()).unwrap());
+    assert_eq!(e["sparse.bin"].logical_size, 8 * 1024 * 1024);
+    assert_eq!(e["sparse.bin"].disk_size, 0);
+}
