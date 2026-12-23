@@ -93,10 +93,16 @@ export function useMemoger() {
 
   /** Loads the current scan and puts the list back at its top. */
   const reload = useCallback(async () => {
-    const loaded = await api.getSummary();
-    setSummary(loaded);
-    setQuery(rootQuery(loaded.rootNode));
     select(null);
+    try {
+      const loaded = await api.getSummary();
+      setSummary(loaded);
+      setQuery(rootQuery(loaded.rootNode));
+    } catch (error) {
+      // Nothing is loaded before the first scan, and after one that was cancelled.
+      setSummary(null);
+      if ((error as Partial<AppError> | null)?.kind !== "noScan") throw error;
+    }
   }, []);
 
   /** Shows an error from a command. A scan the owner cancelled is not an error. */
@@ -113,9 +119,7 @@ export function useMemoger() {
   useEffect(() => {
     api.listDrives().then(setDrives, report);
     // The Rust side keeps its scan when only the window reloads.
-    reload().catch((error) => {
-      if ((error as Partial<AppError> | null)?.kind !== "noScan") report(error);
-    });
+    reload().catch(report);
   }, [reload, report]);
 
   const startScan = useCallback(
@@ -125,12 +129,12 @@ export function useMemoger() {
       setScanRoot(root);
       try {
         await api.startScan(root, setProgress);
-        await reload();
       } catch (error) {
         report(error);
-      } finally {
-        setScanRoot(null);
       }
+      // Whatever happened, show what is loaded now: a cancelled scan leaves nothing.
+      await reload().catch(report);
+      setScanRoot(null);
     },
     [reload, report],
   );

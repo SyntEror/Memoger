@@ -72,6 +72,19 @@ it("shows live totals while scanning and a working Cancel", async () => {
   expect(mocked.cancelScan).toHaveBeenCalled();
 });
 
+it("clears the earlier results when a second scan is cancelled", async () => {
+  // The Rust side lets go of the earlier scan before it reads the drive again.
+  mocked.getSummary.mockResolvedValueOnce(summary());
+  mocked.startScan.mockRejectedValue({ kind: "cancelled" });
+  render(<App />);
+  await screen.findByRole("group", { name: "Used space check" });
+  await userEvent.click(screen.getByRole("button", { name: "Scan C:" }));
+  await waitFor(() => expect(screen.queryByRole("group", { name: "Used space check" })).toBeNull());
+  expect(screen.queryByRole("listbox")).toBeNull();
+  screen.getByText(/Scan a drive to see what is using its space/);
+  expect(screen.queryByRole("alert")).toBeNull(); // cancelling is not an error
+});
+
 it("shows the reconciliation line with all three figures", async () => {
   mocked.getSummary.mockResolvedValue(summary());
   render(<App />);

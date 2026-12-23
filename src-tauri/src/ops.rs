@@ -37,8 +37,8 @@ impl Drop for Running<'_> {
     }
 }
 
-/// Scans and, on success, replaces the current scan; returns the new scan's id. A scan that
-/// is cancelled or cannot start leaves the current one as it was.
+/// Scans and replaces the current scan; returns the new scan's id. A scan that cannot start
+/// leaves the current one as it was; one that is cancelled leaves nothing loaded.
 pub fn start_scan(
     state: &AppState,
     root: ScanRoot,
@@ -69,7 +69,10 @@ pub fn start_scan(
         }
     };
 
-    // The lock is not held from here on: the current scan stays usable while the new one runs.
+    // Two scans of a full drive do not fit in memory together (2.5 GB measured), so the current
+    // one is let go before the drive is read again. First make sure the new one can start.
+    std::fs::read_dir(&path).map_err(|error| AppError::Io { message: error.to_string() })?;
+    *state.lock() = None;
     let env = Env::from_process();
     let index = scan(
         &path,
@@ -302,14 +305,36 @@ mod tests {
     }
 
     #[test]
-    fn cancel_stops_the_scan_and_keeps_the_previous_one() {
+    fn a_new_scan_frees_the_previous_one_before_it_reads_the_drive() {
+        // Two scans of a full drive do not fit in memory together.
+        let (_t, s, first) = real_scan();
+        let sub = child(&s, first, "sub");
+        let mut loaded_while_scanning = Vec::new();
+        start_scan(&s, ScanRoot::Folder { item: sub }, &mut |_| loaded_while_scanning.push(get_summary(&s).is_ok()))
+            .unwrap();
+        assert!(!loaded_while_scanning.is_empty());
+        assert!(loaded_while_scanning.iter().all(|loaded| !loaded), "the earlier scan was still held");
+    }
+
+    #[test]
+    fn a_cancelled_scan_leaves_nothing_loaded() {
         let (_t, s, first) = real_scan();
         let sub = child(&s, first, "sub");
         // The first progress report comes while the folder below is still waiting to be read.
         let result = start_scan(&s, ScanRoot::Folder { item: sub }, &mut |_| cancel_scan(&s));
         assert!(matches!(result, Err(AppError::Cancelled)));
-        assert_eq!(get_summary(&s).unwrap().scan, first);
+        assert!(matches!(get_summary(&s), Err(AppError::NoScan)));
         assert!(!s.scanning.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_keeps_the_current_scan() {
+        let (t, s, first) = real_scan();
+        let sub = child(&s, first, "sub");
+        std::fs::remove_dir_all(t.path().join("sub")).unwrap();
+        let result = start_scan(&s, ScanRoot::Folder { item: sub }, &mut quiet());
+        assert!(matches!(result, Err(AppError::Io { .. })));
+        assert_eq!(get_summary(&s).unwrap().scan, first);
     }
 
     #[test]
