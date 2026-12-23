@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetFileInformationByHandleEx,
-    OPEN_EXISTING,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::core::PCWSTR;
 
@@ -171,4 +171,44 @@ fn plain(target: PathBuf) -> PathBuf {
 /// Windows file time (100 ns ticks since 1601) to Unix milliseconds.
 fn unix_ms(file_time: i64) -> i64 {
     (file_time - 116_444_736_000_000_000) / 10_000
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// The letters of every drive Windows currently has, in order.
+pub fn drive_letters() -> Vec<char> {
+    // SAFETY: no arguments; returns a bit per letter.
+    let mask = unsafe { GetLogicalDrives() };
+    ('A'..='Z').enumerate().filter(|(bit, _)| mask & (1 << bit) != 0).map(|(_, letter)| letter).collect()
+}
+
+/// True for an internal disk. False for removable, network, optical and RAM drives.
+pub fn is_fixed_drive(root: &Path) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    let root = wide(root);
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+}
+
+/// The volume's label and the name of its file system ("NTFS").
+pub fn volume_info(root: &Path) -> io::Result<(String, String)> {
+    let root = wide(root);
+    let (mut label, mut file_system) = ([0u16; 261], [0u16; 261]);
+    // SAFETY: `root` is NUL-terminated and both buffers are valid for their whole length.
+    unsafe {
+        GetVolumeInformationW(PCWSTR(root.as_ptr()), Some(&mut label), None, None, None, Some(&mut file_system))
+    }?;
+    let text = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())]);
+    Ok((text(&label), text(&file_system)))
+}
+
+/// `(total, free)` bytes of the volume that holds the folder `dir`.
+pub fn disk_space(dir: &Path) -> io::Result<(u64, u64)> {
+    let dir = wide(dir);
+    let (mut total, mut free) = (0u64, 0u64);
+    // SAFETY: `dir` is NUL-terminated and both out-pointers are valid for the call.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(dir.as_ptr()), None, Some(&mut total), Some(&mut free)) }?;
+    Ok((total, free))
 }

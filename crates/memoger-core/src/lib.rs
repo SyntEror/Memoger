@@ -8,3 +8,4 @@ pub mod detect;
 pub mod fixtures;
 pub mod index;
 pub mod scan;
+pub mod volume;
