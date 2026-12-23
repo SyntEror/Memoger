@@ -281,11 +281,14 @@ impl IndexBuilder {
         let is_root = dir.0 == 0;
 
         let mut ctx = self.arena.dirs[dir_index].ctx;
-        if ctx.detect_projects
-            && !ctx.zone_root
-            && !at_drive_root
-            && entries.iter().any(|e| e.name.to_str().is_some_and(is_project_marker))
-        {
+        // A repository is always a project of its own. A project file inside a project is a
+        // part of it (a package, a crate), so the project above keeps the name.
+        let holds = |test: &dyn Fn(&str) -> bool| entries.iter().any(|e| e.name.to_str().is_some_and(test));
+        let in_project =
+            ctx.owner.checked_sub(1).is_some_and(|o| self.arena.owners[o as usize].kind == OwnerKind::Project);
+        let starts_project =
+            holds(&|name| name.eq_ignore_ascii_case(".git")) || (!in_project && holds(&|name| is_project_marker(name)));
+        if ctx.detect_projects && !ctx.zone_root && !at_drive_root && starts_project {
             // ponytail: projects with the same folder name share one owner; give Owner a path
             // when per-project identity is needed
             let name = dir_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -792,15 +795,47 @@ mod tests {
     }
 
     #[test]
-    fn nearest_project_root_wins() {
+    fn build_output_with_its_own_package_json_stays_with_the_project() {
+        // Next.js writes a package.json into `.next`, and a whole copy of the app into `.next\standalone`.
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("code", 1)]);
+        t.list(r"C:\code", vec![dir("shop", 2)]);
+        t.list(r"C:\code\shop", vec![file("package.json", 3, 1), dir(".next", 4)]);
+        t.list(r"C:\code\shop\.next", vec![file("package.json", 5, 1), dir("standalone", 6)]);
+        t.list(r"C:\code\shop\.next\standalone", vec![file("package.json", 7, 1), file("server.js", 8, 9)]);
+        let i = t.finish(&[]);
+        for path in [r"C:\code\shop\.next\package.json", r"C:\code\shop\.next\standalone\server.js"] {
+            assert_eq!(info(&i, path).owner.map(|o| o.name), Some("shop".to_string()), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_package_inside_a_project_belongs_to_that_project() {
         let mut t = Tree::new(r"C:\", vec![]);
         t.list(r"C:\", vec![dir("mono", 1)]);
-        t.list(r"C:\mono", vec![file("package.json", 2, 1), dir("packages", 3)]);
+        t.list(r"C:\mono", vec![file("package.json", 2, 1), dir("packages", 3), dir("src-tauri", 7)]);
         t.list(r"C:\mono\packages", vec![dir("web", 4)]);
         t.list(r"C:\mono\packages\web", vec![file("package.json", 5, 1), file("index.ts", 6, 4)]);
+        t.list(r"C:\mono\src-tauri", vec![file("Cargo.toml", 8, 1)]);
         let i = t.finish(&[]);
-        assert_eq!(owner_name(&i, r"C:\mono\packages\web\index.ts").as_deref(), Some("web"));
+        // "web" and "src-tauri" are parts of mono, not projects a person would name
+        assert_eq!(owner_name(&i, r"C:\mono\packages\web\index.ts").as_deref(), Some("mono"));
+        assert_eq!(owner_name(&i, r"C:\mono\src-tauri\Cargo.toml").as_deref(), Some("mono"));
         assert_eq!(owner_name(&i, r"C:\mono\package.json").as_deref(), Some("mono"));
+    }
+
+    #[test]
+    fn a_repository_inside_a_project_is_its_own_project() {
+        // A stray package.json in a folder of projects must not swallow the repositories in it.
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("work", 1)]);
+        t.list(r"C:\work", vec![file("package.json", 2, 1), dir("shop", 3)]);
+        t.list(r"C:\work\shop", vec![dir(".git", 4), file("readme.md", 5, 1), dir("api", 6)]);
+        t.list(r"C:\work\shop\api", vec![file("Cargo.toml", 7, 1)]);
+        let i = t.finish(&[]);
+        assert_eq!(owner_name(&i, r"C:\work\package.json").as_deref(), Some("work"));
+        assert_eq!(owner_name(&i, r"C:\work\shop\readme.md").as_deref(), Some("shop"));
+        assert_eq!(owner_name(&i, r"C:\work\shop\api\Cargo.toml").as_deref(), Some("shop"));
     }
 
     #[test]

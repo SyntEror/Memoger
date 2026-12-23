@@ -156,9 +156,11 @@ pub fn is_project_marker(name: &str) -> bool {
         || name.len() > ".csproj".len() && name.to_ascii_lowercase().ends_with(".csproj")
 }
 
-/// Below a folder with one of these names no new project starts: what is inside belongs to
-/// the project above.
-pub const PROJECT_SKIP_DIRS: [&str; 3] = ["node_modules", ".git", "target"];
+/// A folder with one of these names is never a project, and no project starts below it: what
+/// is inside belongs to the project above. Dependencies, version history and build output
+/// often carry project files of their own (`.next\package.json`).
+pub const PROJECT_SKIP_DIRS: [&str; 10] =
+    ["node_modules", ".git", "target", ".next", ".nuxt", ".turbo", ".output", ".svelte-kit", ".vercel", ".venv"];
 
 /// Files Windows keeps at the root of a drive.
 pub const SYSTEM_ROOT_FILES: [&str; 4] = ["pagefile.sys", "hiberfil.sys", "swapfile.sys", "DumpStack.log.tmp"];
