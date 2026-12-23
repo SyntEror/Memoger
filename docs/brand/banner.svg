@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 372" width="1200" height="372">
+  <title>Memoger: see where every byte on the drive goes</title>
+  <!--
+    The README banner: the top of Memoger's window, drawn large. Every figure is made up.
+    The colours are the app's tokens (src/styles/tokens.css), light and dark.
+    It uses fonts that ship with Windows 11 (Bahnschrift, Segoe UI Variable), so it is exported
+    to banner-light.png and banner-dark.png for the README rather than linked directly.
+  -->
+  <style>
+    svg{--ground:#e9ecef;--surface:#ffffff;--ink:#14171a;--ink-2:#5c6670;--ink-3:#8a939d;--line:rgba(20,23,26,.12);--line-strong:rgba(20,23,26,.3);--track:#e3e6ea;--system:#4b5560;--on-system:#ffffff;--recycleBin:#8b95a1;--on-recycleBin:#0b0b0b;--caches:#f2a600;--on-caches:#0b0b0b;--games:#ee7fac;--on-games:#0b0b0b;--apps:#257de0;--on-apps:#ffffff;--development:#008a17;--on-development:#ffffff;--videos:#6a4ce2;--on-videos:#ffffff;--images:#f47230;--on-images:#0b0b0b;--audio:#00b894;--on-audio:#0b0b0b;--documents:#1757ac;--on-documents:#ffffff;--archives:#ec4647;--on-archives:#0b0b0b;--other:#aab3bd;--on-other:#0b0b0b}
+    @media (prefers-color-scheme: dark){svg{--ground:#131518;--surface:#1c1f23;--ink:#eceef0;--ink-2:#9aa3ad;--ink-3:#6f7882;--line:rgba(255,255,255,.1);--line-strong:rgba(255,255,255,.3);--track:#2a2e34;--system:#939da9;--on-system:#0b0b0b;--recycleBin:#6b7480;--on-recycleBin:#ffffff;--caches:#d28e05;--on-caches:#0b0b0b;--games:#e24d8b;--on-games:#0b0b0b;--apps:#338ced;--on-apps:#0b0b0b;--development:#0aac23;--on-development:#0b0b0b;--videos:#9887ef;--on-videos:#0b0b0b;--images:#e76624;--on-images:#0b0b0b;--audio:#00a888;--on-audio:#0b0b0b;--documents:#2370cd;--on-documents:#ffffff;--archives:#eb6263;--on-archives:#0b0b0b;--other:#4d545d;--on-other:#ffffff}}
+    text{font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;fill:var(--ink-2)}
+    .fig,.ruler,.wordmark{font-family:Bahnschrift,"Segoe UI Variable Display","Segoe UI",sans-serif;font-stretch:87.5%;font-variant-numeric:tabular-nums}
+    .fig{font-weight:600;letter-spacing:.01em;fill:var(--ink)}
+    .ruler{font-weight:500;fill:var(--ink-3)}
+    .wordmark{font-weight:700;letter-spacing:.2em;fill:var(--ink)}
+    .label{font-size:13px;font-weight:600;letter-spacing:.08em}
+    .op{fill:var(--ink-3)}
+    .tick{fill:var(--line-strong)}
+    .c-free{fill:var(--track)}
+    .c-system{fill:var(--system)}.on-system{fill:var(--on-system)}
+    .c-recycleBin{fill:var(--recycleBin)}.on-recycleBin{fill:var(--on-recycleBin)}
+    .c-caches{fill:var(--caches)}.on-caches{fill:var(--on-caches)}
+    .c-games{fill:var(--games)}.on-games{fill:var(--on-games)}
+    .c-apps{fill:var(--apps)}.on-apps{fill:var(--on-apps)}
+    .c-development{fill:var(--development)}.on-development{fill:var(--on-development)}
+    .c-videos{fill:var(--videos)}.on-videos{fill:var(--on-videos)}
+    .c-images{fill:var(--images)}.on-images{fill:var(--on-images)}
+    .c-audio{fill:var(--audio)}.on-audio{fill:var(--on-audio)}
+    .c-documents{fill:var(--documents)}.on-documents{fill:var(--on-documents)}
+    .c-archives{fill:var(--archives)}.on-archives{fill:var(--on-archives)}
+    .c-other{fill:var(--other)}.on-other{fill:var(--on-other)}
+  </style>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#272c33"/>
+      <stop offset="1" stop-color="#14171a"/>
+    </linearGradient>
+    <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" style="fill:var(--track)"/>
+      <rect width="2.5" height="8" style="fill:var(--ink-3)"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="372" rx="28" style="fill:var(--ground)"/>
+  <rect x="20.5" y="20.5" width="1159" height="331" rx="16" style="fill:var(--surface);stroke:var(--line)"/>
+
+  <svg x="56" y="50" width="76" height="76" viewBox="64 64 896 896">
+    <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#tile)"/>
+    <rect x="68.5" y="68.5" width="887" height="887" rx="203.5" fill="none" stroke="#fff" stroke-opacity=".18" stroke-width="9"/>
+    <rect x="192" y="320" width="118" height="256" rx="36" fill="#ee7fac"/>
+    <rect x="330" y="320" width="236" height="256" rx="36" fill="#338ced"/>
+    <rect x="586" y="320" width="108" height="256" rx="36" fill="#0aac23"/>
+    <rect x="714" y="320" width="118" height="256" rx="36" fill="#30353c"/>
+    <g fill="#aab3bd">
+      <rect x="192" y="640" width="28" height="96" rx="6"/>
+      <rect x="396" y="640" width="28" height="56" rx="6"/>
+      <rect x="600" y="640" width="28" height="56" rx="6"/>
+      <rect x="804" y="640" width="28" height="96" rx="6"/>
+    </g>
+  </svg>
+  <text x="152" y="86" class="wordmark" font-size="30">MEMOGER</text>
+  <text x="152" y="114" font-size="18">See where every byte on the drive goes.</text>
+
+  <text x="1144" y="92" text-anchor="end" font-size="18"><tspan class="fig" font-size="44">742.6 GB</tspan> used</text>
+  <text x="1144" y="120" text-anchor="end" font-size="15"><tspan class="fig" font-size="18">188.9 GB</tspan> free<tspan dx="14" class="fig" font-size="18">931.5 GB</tspan> on C:\</text>
+
+  <g>
+    <rect x="56.0" y="160" width="53.6" height="56" rx="8" class="c-system"/>
+    <text x="67.0" y="196" class="fig on-system" font-size="21">5%</text>
+    <rect x="113.6" y="160" width="7.1" height="56" rx="8" class="c-recycleBin"/>
+    <rect x="124.7" y="160" width="68.6" height="56" rx="8" class="c-caches"/>
+    <text x="135.7" y="196" class="fig on-caches" font-size="21">7%</text>
+    <rect x="197.3" y="160" width="236.3" height="56" rx="8" class="c-games"/>
+    <text x="208.3" y="196" class="fig on-games" font-size="21">23%</text>
+    <rect x="437.7" y="160" width="82.6" height="56" rx="8" class="c-apps"/>
+    <text x="448.7" y="196" class="fig on-apps" font-size="21">8%</text>
+    <rect x="524.3" y="160" width="146.6" height="56" rx="8" class="c-development"/>
+    <text x="535.3" y="196" class="fig on-development" font-size="21">14%</text>
+    <rect x="674.9" y="160" width="107.2" height="56" rx="8" class="c-videos"/>
+    <text x="685.9" y="196" class="fig on-videos" font-size="21">10%</text>
+    <rect x="786.1" y="160" width="43.3" height="56" rx="8" class="c-images"/>
+    <text x="797.1" y="196" class="fig on-images" font-size="21">4%</text>
+    <rect x="833.4" y="160" width="14.0" height="56" rx="8" class="c-audio"/>
+    <rect x="851.4" y="160" width="23.7" height="56" rx="8" class="c-documents"/>
+    <rect x="879.1" y="160" width="30.9" height="56" rx="8" class="c-archives"/>
+    <rect x="914.0" y="160" width="8.0" height="56" rx="8" class="c-other"/>
+    <rect x="926.0" y="160" width="3.9" height="56" rx="8" fill="url(#hatch)"/>
+    <rect x="933.9" y="160" width="210.1" height="56" rx="8" class="c-free"/>
+  </g>
+  <g>
+    <rect x="56.0" y="224" width="1.5" height="30" class="tick"/>
+    <rect x="348.0" y="224" width="1.5" height="30" class="tick"/>
+    <text x="356.0" y="251" class="ruler" font-size="15">250</text>
+    <rect x="640.0" y="224" width="1.5" height="30" class="tick"/>
+    <text x="648.0" y="251" class="ruler" font-size="15">500</text>
+    <rect x="932.0" y="224" width="1.5" height="30" class="tick"/>
+    <text x="940.0" y="251" class="ruler" font-size="15">750 GB</text>
+  </g>
+
+  <text x="56" y="310"><tspan class="label">WINDOWS REPORTS USED</tspan><tspan dx="10" class="fig" font-size="22">742.6 GB</tspan><tspan dx="16" class="fig op" font-size="22">=</tspan><tspan dx="16" class="label">MEMOGER FOUND</tspan><tspan dx="10" class="fig" font-size="22">739.1 GB</tspan><tspan dx="16" class="fig op" font-size="22">+</tspan><tspan dx="16" class="label">UNACCOUNTED</tspan><tspan dx="10" class="fig" font-size="22">3.5 GB</tspan></text>
+  <text x="1144" y="310" text-anchor="end" class="label">READ-ONLY · NO NETWORK</text>
+</svg>
