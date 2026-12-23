@@ -298,12 +298,11 @@ fn directed(ordering: Ordering, descending: bool) -> Ordering {
 /// Sorts in place. Equal rows keep scan order, so a page is the same every time it is asked for.
 fn sort_items(index: &Index, ids: &mut Vec<NodeId>, sort: Sort, descending: bool, size: &(dyn Fn(NodeId) -> u64 + Sync)) {
     let nodes = index.nodes();
-    if sort == Sort::Name {
-        let lower = |id: &NodeId| index.name(*id).chars().flat_map(char::to_lowercase);
-        ids.par_sort_unstable_by(|a, b| directed(lower(a).cmp(lower(b)), descending).then(a.cmp(b)));
-        return;
-    }
+    // ponytail: names are ordered by their bytes with only A-Z folded to a-z; use a real
+    // collation if accented names ever need to sort beside their plain letters.
+    let lower = |id: NodeId| index.name(id).bytes().map(|byte| byte.to_ascii_lowercase());
     // Sorting small (key, id) pairs is much faster than chasing each id into the node list.
+    // For a name the key is its first eight bytes, which settles most pairs on its own.
     let mut keyed: Vec<(u64, NodeId)> = ids
         .par_iter()
         .map(|&id| {
@@ -314,12 +313,24 @@ fn sort_items(index: &Index, ids: &mut Vec<NodeId>, sort: Sort, descending: bool
                 Sort::Modified => node.modified as u64,
                 Sort::Accessed => node.accessed as u64,
                 Sort::ItemCount => index.item_count(id),
-                Sort::Name => unreachable!("handled above"),
+                Sort::Name => {
+                    let mut start = [0u8; 8];
+                    for (slot, byte) in start.iter_mut().zip(lower(id)) {
+                        *slot = byte;
+                    }
+                    u64::from_be_bytes(start)
+                }
             };
             (key, id)
         })
         .collect();
-    keyed.par_sort_unstable_by(|a, b| directed(a.0.cmp(&b.0), descending).then(a.1.cmp(&b.1)));
+    keyed.par_sort_unstable_by(|a, b| {
+        let mut ordering = a.0.cmp(&b.0);
+        if sort == Sort::Name && ordering.is_eq() {
+            ordering = lower(a.1).skip(8).cmp(lower(b.1).skip(8));
+        }
+        directed(ordering, descending).then(a.1.cmp(&b.1))
+    });
     *ids = keyed.into_iter().map(|(_, id)| id).collect();
 }
 
@@ -494,6 +505,18 @@ mod tests {
     }
 
     #[test]
+    fn names_sort_without_regard_to_case() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![file("Beta.txt", 1, 1), file("alpha.txt", 2, 1), file("ALPHA2.txt", 3, 1), file("gamma.txt", 4, 1), file("Alpha.txt", 5, 1)]);
+        let i = t.finish(&[]);
+        let page = run(&i, &Query { sort: Sort::Name, descending: false, ..query(Scope::Files) });
+        // equal names keep scan order
+        assert_eq!(names(&page), vec!["alpha.txt", "Alpha.txt", "ALPHA2.txt", "Beta.txt", "gamma.txt"]);
+        let page = run(&i, &Query { sort: Sort::Name, descending: true, ..query(Scope::Files) });
+        assert_eq!(names(&page)[0], "gamma.txt");
+    }
+
+    #[test]
     fn groups_by_category_sum_to_total() {
         let i = sample_index(NOW);
         let page = run(&i, &query(Scope::Groups { by: GroupBy::Category }));
@@ -662,5 +685,13 @@ mod tests {
         assert_eq!((first.total, first.rows.len(), second.rows.len()), (5_000_000, 200, 200));
         assert!(first_took.as_millis() < 1_000, "first page took {first_took:?}");
         assert!(second_took.as_millis() < 50, "second page took {second_took:?}");
+
+        // Names are the slowest thing to sort by: they are compared as text, not as numbers.
+        let started = std::time::Instant::now();
+        let by_name = engine.run(&i, &Query { sort: Sort::Name, descending: false, limit: 200, ..query(Scope::Files) }, NOW);
+        let name_took = started.elapsed();
+        println!("by name {name_took:?}");
+        assert_eq!(names(&by_name)[0], "file-0.bin");
+        assert!(name_took.as_millis() < 1_000, "sorting by name took {name_took:?}");
     }
 }
