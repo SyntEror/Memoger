@@ -7,3 +7,4 @@ pub mod detect;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 pub mod index;
+pub mod scan;
