@@ -4,3 +4,5 @@ dist/
 graphify-out/
 src-tauri/gen/
 .superpowers/
+*.log
+*.local

@@ -1,0 +1,1 @@
+//! Memoger core: scan a drive, index it, answer queries. No interface code lives here.

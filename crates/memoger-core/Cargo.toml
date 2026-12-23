@@ -1,0 +1,7 @@
+[package]
+name = "memoger-core"
+version = "0.1.0"
+edition = "2024"
+description = "Memoger's scanner, index and queries. No interface code."
+
+[dependencies]
