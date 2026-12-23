@@ -86,3 +86,39 @@ pub fn find(index: &Index, path: &str) -> NodeId {
     }
     id
 }
+
+const DAY_MS: i64 = 86_400_000;
+
+fn aged(mut entry: RawEntry, now_ms: i64, modified_days_ago: i64, created_days_ago: i64) -> RawEntry {
+    entry.modified_ms = now_ms - modified_days_ago * DAY_MS;
+    entry.accessed_ms = entry.modified_ms;
+    entry.created_ms = now_ms - created_days_ago * DAY_MS;
+    entry
+}
+
+/// A small drive with two videos, a picture and one project:
+///
+/// | Path                                  | Bytes | Category    | Modified     | Created      |
+/// |---------------------------------------|-------|-------------|--------------|--------------|
+/// | `C:\media\holiday.mp4`                | 500   | Videos      | 10 days ago  | 20 days ago  |
+/// | `C:\media\old.mp4`                    | 300   | Videos      | 4 years ago  | 5 years ago  |
+/// | `C:\media\pic.png`                    | 50    | Images      | 200 days ago | 300 days ago |
+/// | `C:\code\app\package.json`            | 1     | Development | 10 days ago  | 400 days ago |
+/// | `C:\code\app\node_modules\x\index.js` | 100   | Development | 2 years ago  | 3 years ago  |
+pub fn sample_index(now_ms: i64) -> Index {
+    let mut t = Tree::new(r"C:\", vec![]);
+    t.list(r"C:\", vec![dir("media", 1), dir("code", 2)]);
+    t.list(
+        r"C:\media",
+        vec![
+            aged(file("holiday.mp4", 3, 500), now_ms, 10, 20),
+            aged(file("old.mp4", 4, 300), now_ms, 4 * 365, 5 * 365),
+            aged(file("pic.png", 5, 50), now_ms, 200, 300),
+        ],
+    );
+    t.list(r"C:\code", vec![dir("app", 6)]);
+    t.list(r"C:\code\app", vec![aged(file("package.json", 7, 1), now_ms, 10, 400), dir("node_modules", 8)]);
+    t.list(r"C:\code\app\node_modules", vec![dir("x", 9)]);
+    t.list(r"C:\code\app\node_modules\x", vec![aged(file("index.js", 10, 100), now_ms, 2 * 365, 3 * 365)]);
+    t.finish(&[])
+}

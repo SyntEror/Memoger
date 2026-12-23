@@ -9,3 +9,4 @@ pub mod fixtures;
 pub mod index;
 pub mod scan;
 pub mod volume;
+pub mod query;

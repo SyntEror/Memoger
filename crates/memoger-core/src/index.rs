@@ -81,7 +81,7 @@ pub(crate) struct Node {
     pub(crate) parent: u32,
     name_off: u32,
     /// 0 for none, otherwise 1 + an index into `Arena::owners`.
-    owner: u32,
+    pub(crate) owner: u32,
     /// Folder: its index in `Arena::dirs`.
     dir: u32,
     /// Unix seconds.
@@ -633,6 +633,29 @@ impl Index {
 
     fn owner(&self, node: &Node) -> Option<&Owner> {
         node.owner.checked_sub(1).map(|i| &self.arena.owners[i as usize])
+    }
+
+    // What the query engine reads directly, without building a `NodeInfo` per item.
+
+    pub(crate) fn nodes(&self) -> &[Node] {
+        &self.arena.nodes
+    }
+
+    pub(crate) fn name(&self, id: NodeId) -> &str {
+        self.arena.name(id.0)
+    }
+
+    /// Every owner in this scan. `Node::owner` is 1 + an index into this.
+    pub(crate) fn owners(&self) -> &[Owner] {
+        &self.arena.owners
+    }
+
+    /// Files inside a folder at any depth; 1 for a file or link.
+    pub(crate) fn item_count(&self, id: NodeId) -> u64 {
+        match self.arena.nodes[id.0 as usize].dir {
+            NONE => 1,
+            dir => self.arena.dirs[dir as usize].item_count,
+        }
     }
 }
 

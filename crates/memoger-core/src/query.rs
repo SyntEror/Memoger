@@ -1,0 +1,666 @@
+//! Answers one page of rows at a time: a folder's children, every file, or files in groups,
+//! with sorting and filtering. The interface never holds the whole tree.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::category::Category;
+use crate::index::{Index, Node, NodeId, NodeInfo, NodeKind};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Scope {
+    /// The direct children of one folder. Only the category and text filters apply.
+    Children { parent: NodeId },
+    /// Every file in the scan.
+    Files,
+    /// One row per group of the files that pass the filter.
+    Groups { by: GroupBy },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GroupBy {
+    Category,
+    Owner,
+    FileType,
+    AgeBand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Sort {
+    Size,
+    Created,
+    Modified,
+    Accessed,
+    Name,
+    ItemCount,
+}
+
+/// How long ago a file was last modified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgeBand {
+    /// Under 30 days.
+    ThisMonth,
+    /// Under 365 days.
+    ThisYear,
+    /// Under 1,095 days.
+    OneToThreeYears,
+    Older,
+}
+
+impl AgeBand {
+    const ALL: [AgeBand; 4] = [AgeBand::ThisMonth, AgeBand::ThisYear, AgeBand::OneToThreeYears, AgeBand::Older];
+
+    fn of(modified_s: u32, now_s: i64) -> AgeBand {
+        match (now_s - modified_s as i64) / 86_400 {
+            ..30 => AgeBand::ThisMonth,
+            30..365 => AgeBand::ThisYear,
+            365..1_095 => AgeBand::OneToThreeYears,
+            _ => AgeBand::Older,
+        }
+    }
+}
+
+/// Every field is optional. A group row's `key` goes into the matching field to open the group.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Filter {
+    pub category: Option<Category>,
+    /// An owner's name. The empty string selects files with no known owner.
+    pub owner: Option<String>,
+    /// A lowercase extension without the dot. The empty string selects files with none.
+    pub file_type: Option<String>,
+    pub age_band: Option<AgeBand>,
+    pub min_size: Option<u64>,
+    /// Inclusive range, Unix milliseconds.
+    pub created: Option<(i64, i64)>,
+    pub modified: Option<(i64, i64)>,
+    /// Matches a file's name or the name of any folder above it, ignoring case.
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Query {
+    pub scope: Scope,
+    #[serde(default)]
+    pub filter: Filter,
+    pub sort: Sort,
+    pub descending: bool,
+    pub offset: usize,
+    /// At most 500 rows are returned whatever is asked.
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "row", rename_all = "camelCase")]
+pub enum Row {
+    Item(NodeInfo),
+    /// For category and age-band groups the label is the key: the interface has the words.
+    #[serde(rename_all = "camelCase")]
+    Group { key: String, label: String, disk_size: u64, count: u64 },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    /// Rows the whole query has, of which `rows` is one page.
+    pub total: usize,
+    pub rows: Vec<Row>,
+}
+
+const MAX_LIMIT: usize = 500;
+
+enum Answer {
+    Items(Vec<NodeId>),
+    Groups(Vec<Row>),
+}
+
+/// Runs queries against one index and remembers the last full answer, so paging through it
+/// costs nothing. Make a new engine for each scan.
+#[derive(Default)]
+pub struct QueryEngine {
+    /// The last query, without its offset and limit, and its whole answer.
+    last: Option<((Scope, Filter, Sort, bool), Answer)>,
+}
+
+impl QueryEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `now_ms` is today, for the age bands.
+    pub fn run(&mut self, index: &Index, q: &Query, now_ms: i64) -> Page {
+        let key = (q.scope.clone(), q.filter.clone(), q.sort, q.descending);
+        if self.last.as_ref().map(|(k, _)| k) != Some(&key) {
+            let answer = answer(index, q, now_ms / 1000);
+            self.last = Some((key, answer));
+        }
+        let limit = q.limit.min(MAX_LIMIT);
+        match &self.last.as_ref().expect("just set").1 {
+            Answer::Groups(rows) => {
+                Page { total: rows.len(), rows: rows.iter().skip(q.offset).take(limit).cloned().collect() }
+            }
+            Answer::Items(ids) => {
+                // In a folder view filtered to one category, a folder shows that category's bytes.
+                let shown_category = match q.scope {
+                    Scope::Children { .. } => q.filter.category,
+                    _ => None,
+                };
+                let rows = ids
+                    .iter()
+                    .skip(q.offset)
+                    .take(limit)
+                    .filter_map(|&id| {
+                        let mut info = index.info(id)?;
+                        if let (Some(category), NodeKind::Dir) = (shown_category, info.kind) {
+                            info.disk_size = index.category_bytes(id)[category.index()];
+                        }
+                        Some(Row::Item(info))
+                    })
+                    .collect();
+                Page { total: ids.len(), rows }
+            }
+        }
+    }
+}
+
+fn answer(index: &Index, q: &Query, now_s: i64) -> Answer {
+    let text = q.filter.text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_lowercase);
+    match &q.scope {
+        Scope::Children { parent } => {
+            let category = q.filter.category;
+            let size = |id: NodeId| match category {
+                Some(c) => index.category_bytes(id)[c.index()],
+                None => index.nodes()[id.0 as usize].disk_size,
+            };
+            let mut ids: Vec<NodeId> = index
+                .children(*parent)
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let node = &index.nodes()[id.0 as usize];
+                    let in_category = match category {
+                        None => true,
+                        Some(c) if node.kind() == NodeKind::Dir => index.category_bytes(id)[c.index()] > 0,
+                        Some(c) => node.category() == c,
+                    };
+                    in_category && text.as_deref().is_none_or(|t| contains_lower(index.name(id), t))
+                })
+                .collect();
+            sort_items(index, &mut ids, q.sort, q.descending, &size);
+            Answer::Items(ids)
+        }
+        Scope::Files => {
+            let matcher = Matcher::new(index, &q.filter, text.as_deref(), now_s);
+            let nodes = index.nodes();
+            let mut ids: Vec<NodeId> = (0..nodes.len() as u32)
+                .into_par_iter()
+                .filter(|&id| matcher.file(id, &nodes[id as usize]))
+                .map(NodeId)
+                .collect();
+            sort_items(index, &mut ids, q.sort, q.descending, &|id: NodeId| nodes[id.0 as usize].disk_size);
+            Answer::Items(ids)
+        }
+        Scope::Groups { by } => {
+            let matcher = Matcher::new(index, &q.filter, text.as_deref(), now_s);
+            Answer::Groups(groups(index, *by, &matcher, q.sort, q.descending, now_s))
+        }
+    }
+}
+
+/// Decides whether a file passes a filter. Built once per query.
+struct Matcher<'a> {
+    index: &'a Index,
+    filter: &'a Filter,
+    now_s: i64,
+    /// Lowercase search text.
+    text: Option<&'a str>,
+    /// Per node: a folder whose name, or the name of a folder above it, matches the text.
+    folder_matches: Vec<bool>,
+    /// Per owner slot (0 is "no owner"): does it carry the wanted name?
+    owner_matches: Option<Vec<bool>>,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(index: &'a Index, filter: &'a Filter, text: Option<&'a str>, now_s: i64) -> Self {
+        let nodes = index.nodes();
+        let mut folder_matches = Vec::new();
+        if let Some(text) = text {
+            // ponytail: text does not match across a path separator; build full paths if that is ever wanted
+            // A folder always comes before what is inside it, so one pass in order is enough.
+            // The root is skipped: its name is the scanned path itself.
+            folder_matches = vec![false; nodes.len()];
+            for id in 1..nodes.len() {
+                let node = &nodes[id];
+                if node.kind() == NodeKind::Dir {
+                    folder_matches[id] =
+                        folder_matches[node.parent as usize] || contains_lower(index.name(NodeId(id as u32)), text);
+                }
+            }
+        }
+        let owner_matches = filter.owner.as_ref().map(|wanted| {
+            std::iter::once(wanted.is_empty()).chain(index.owners().iter().map(|o| &o.name == wanted)).collect()
+        });
+        Matcher { index, filter, now_s, text, folder_matches, owner_matches }
+    }
+
+    fn file(&self, id: u32, node: &Node) -> bool {
+        let f = self.filter;
+        let within = |range: Option<(i64, i64)>, seconds: u32| {
+            range.is_none_or(|(from, to)| (from..=to).contains(&(seconds as i64 * 1000)))
+        };
+        node.kind() == NodeKind::File
+            && f.category.is_none_or(|c| node.category() == c)
+            && f.min_size.is_none_or(|min| node.disk_size >= min)
+            && self.owner_matches.as_ref().is_none_or(|ok| ok[node.owner as usize])
+            && f.age_band.is_none_or(|band| AgeBand::of(node.modified, self.now_s) == band)
+            && within(f.created, node.created)
+            && within(f.modified, node.modified)
+            && f.file_type.as_ref().is_none_or(|t| extension(self.index.name(NodeId(id))).eq_ignore_ascii_case(t))
+            && self.text.is_none_or(|t| {
+                self.folder_matches[node.parent as usize] || contains_lower(self.index.name(NodeId(id)), t)
+            })
+    }
+}
+
+/// The part after the last dot. Empty for a dotfile, and for a "dot" that is punctuation
+/// in a longer name rather than the start of an extension.
+fn extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => {
+            let ext = &name[dot + 1..];
+            if ext.len() > 16 || ext.contains(' ') { "" } else { ext }
+        }
+        _ => "",
+    }
+}
+
+fn contains_lower(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let needle = needle_lower.as_bytes();
+        haystack.as_bytes().windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn directed(ordering: Ordering, descending: bool) -> Ordering {
+    if descending { ordering.reverse() } else { ordering }
+}
+
+/// Sorts in place. Equal rows keep scan order, so a page is the same every time it is asked for.
+fn sort_items(index: &Index, ids: &mut Vec<NodeId>, sort: Sort, descending: bool, size: &(dyn Fn(NodeId) -> u64 + Sync)) {
+    let nodes = index.nodes();
+    if sort == Sort::Name {
+        let lower = |id: &NodeId| index.name(*id).chars().flat_map(char::to_lowercase);
+        ids.par_sort_unstable_by(|a, b| directed(lower(a).cmp(lower(b)), descending).then(a.cmp(b)));
+        return;
+    }
+    // Sorting small (key, id) pairs is much faster than chasing each id into the node list.
+    let mut keyed: Vec<(u64, NodeId)> = ids
+        .par_iter()
+        .map(|&id| {
+            let node = &nodes[id.0 as usize];
+            let key = match sort {
+                Sort::Size => size(id),
+                Sort::Created => node.created as u64,
+                Sort::Modified => node.modified as u64,
+                Sort::Accessed => node.accessed as u64,
+                Sort::ItemCount => index.item_count(id),
+                Sort::Name => unreachable!("handled above"),
+            };
+            (key, id)
+        })
+        .collect();
+    keyed.par_sort_unstable_by(|a, b| directed(a.0.cmp(&b.0), descending).then(a.1.cmp(&b.1)));
+    *ids = keyed.into_iter().map(|(_, id)| id).collect();
+}
+
+fn wire_name<T: Serialize>(value: T) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+fn groups(index: &Index, by: GroupBy, matcher: &Matcher, sort: Sort, descending: bool, now_s: i64) -> Vec<Row> {
+    // Each file falls into a numbered slot; the slots get their names afterwards.
+    let mut slots: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut extensions: Vec<String> = Vec::new();
+    let mut extension_slot: HashMap<String, u32> = HashMap::new();
+    for (id, node) in index.nodes().iter().enumerate() {
+        if !matcher.file(id as u32, node) {
+            continue;
+        }
+        let slot = match by {
+            GroupBy::Category => node.category().index() as u32,
+            GroupBy::Owner => node.owner,
+            GroupBy::AgeBand => AgeBand::of(node.modified, now_s) as u32,
+            GroupBy::FileType => {
+                let ext = extension(index.name(NodeId(id as u32))).to_ascii_lowercase();
+                match extension_slot.get(&ext) {
+                    Some(&slot) => slot,
+                    None => {
+                        extensions.push(ext.clone());
+                        extension_slot.insert(ext, extensions.len() as u32 - 1);
+                        extensions.len() as u32 - 1
+                    }
+                }
+            }
+        };
+        let (bytes, count) = slots.entry(slot).or_default();
+        *bytes += node.disk_size;
+        *count += 1;
+    }
+
+    // Two owners can share a name (a program seen by name and by record), so merge by key.
+    let mut by_key: HashMap<String, (String, u64, u64)> = HashMap::new();
+    for (slot, (bytes, count)) in slots {
+        let (key, label) = match by {
+            GroupBy::Category => {
+                let key = wire_name(Category::ALL[slot as usize]);
+                (key.clone(), key)
+            }
+            GroupBy::AgeBand => {
+                let key = wire_name(AgeBand::ALL[slot as usize]);
+                (key.clone(), key)
+            }
+            GroupBy::Owner => match slot.checked_sub(1) {
+                Some(i) => {
+                    let name = index.owners()[i as usize].name.clone();
+                    (name.clone(), name)
+                }
+                None => (String::new(), "Unknown".to_owned()),
+            },
+            GroupBy::FileType => {
+                let ext = extensions[slot as usize].clone();
+                let label = if ext.is_empty() { "No extension".to_owned() } else { format!(".{ext}") };
+                (ext, label)
+            }
+        };
+        let group = by_key.entry(key).or_insert((label, 0, 0));
+        group.1 += bytes;
+        group.2 += count;
+    }
+
+    let mut rows: Vec<(String, String, u64, u64)> =
+        by_key.into_iter().map(|(key, (label, bytes, count))| (key, label, bytes, count)).collect();
+    rows.sort_by(|a, b| {
+        let ordering = match sort {
+            Sort::Name => a.1.to_lowercase().cmp(&b.1.to_lowercase()),
+            Sort::ItemCount => a.3.cmp(&b.3),
+            _ => a.2.cmp(&b.2),
+        };
+        directed(ordering, descending).then_with(|| a.0.cmp(&b.0))
+    });
+    rows.into_iter().map(|(key, label, disk_size, count)| Row::Group { key, label, disk_size, count }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{Tree, dir, file, find, sample_index};
+
+    /// 2026-12-23, in Unix milliseconds.
+    const NOW: i64 = 1_797_984_000_000;
+    const DAY: i64 = 86_400_000;
+
+    fn query(scope: Scope) -> Query {
+        Query { scope, filter: Filter::default(), sort: Sort::Size, descending: true, offset: 0, limit: 100 }
+    }
+
+    fn run(index: &Index, q: &Query) -> Page {
+        QueryEngine::new().run(index, q, NOW)
+    }
+
+    /// `(name, size)` of each item row.
+    fn items(page: &Page) -> Vec<(String, u64)> {
+        page.rows
+            .iter()
+            .map(|row| match row {
+                Row::Item(info) => (info.name.clone(), info.disk_size),
+                Row::Group { .. } => panic!("expected an item row"),
+            })
+            .collect()
+    }
+
+    /// `(key, bytes, count)` of each group row, sorted by key.
+    fn groups(page: &Page) -> Vec<(String, u64, u64)> {
+        let mut out: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| match row {
+                Row::Group { key, disk_size, count, .. } => (key.clone(), *disk_size, *count),
+                Row::Item(_) => panic!("expected a group row"),
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn names(page: &Page) -> Vec<String> {
+        items(page).into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn children_sorted_by_size() {
+        let i = sample_index(NOW);
+        let page = run(&i, &query(Scope::Children { parent: i.root() }));
+        assert_eq!(items(&page), vec![("media".to_string(), 850), ("code".to_string(), 101)]);
+        assert_eq!(page.total, 2);
+    }
+
+    #[test]
+    fn paging_reports_the_full_total() {
+        let i = sample_index(NOW);
+        let page = run(&i, &Query { offset: 2, limit: 2, ..query(Scope::Files) });
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.total, 5);
+        assert_eq!(names(&page), vec!["index.js", "pic.png"]);
+        assert!(run(&i, &Query { offset: 99, ..query(Scope::Files) }).rows.is_empty());
+    }
+
+    #[test]
+    fn category_filter_in_children_scope() {
+        let i = sample_index(NOW);
+        let filter = Filter { category: Some(Category::Videos), ..Filter::default() };
+        let page = run(&i, &Query { filter: filter.clone(), ..query(Scope::Children { parent: i.root() }) });
+        assert_eq!(items(&page), vec![("media".to_string(), 800)]);
+        // inside the folder only the videos are listed
+        let media = find(&i, r"C:\media");
+        let page = run(&i, &Query { filter, ..query(Scope::Children { parent: media }) });
+        assert_eq!(names(&page), vec!["holiday.mp4", "old.mp4"]);
+    }
+
+    #[test]
+    fn files_sorted_by_created_ascending() {
+        let i = sample_index(NOW);
+        let page = run(&i, &Query { sort: Sort::Created, descending: false, ..query(Scope::Files) });
+        assert_eq!(names(&page), vec!["old.mp4", "index.js", "package.json", "pic.png", "holiday.mp4"]);
+    }
+
+    #[test]
+    fn children_sorted_by_name_and_item_count() {
+        let i = sample_index(NOW);
+        let root = Scope::Children { parent: i.root() };
+        let by_name = run(&i, &Query { sort: Sort::Name, descending: false, ..query(root.clone()) });
+        assert_eq!(names(&by_name), vec!["code", "media"]);
+        let by_count = run(&i, &Query { sort: Sort::ItemCount, ..query(root) });
+        assert_eq!(names(&by_count), vec!["media", "code"]);
+    }
+
+    #[test]
+    fn groups_by_category_sum_to_total() {
+        let i = sample_index(NOW);
+        let page = run(&i, &query(Scope::Groups { by: GroupBy::Category }));
+        assert_eq!(
+            groups(&page),
+            vec![("development".to_string(), 101, 2), ("images".to_string(), 50, 1), ("videos".to_string(), 800, 2)]
+        );
+        assert_eq!(groups(&page).iter().map(|g| g.1).sum::<u64>(), i.totals().disk_bytes);
+        // largest first, as asked
+        assert!(matches!(&page.rows[0], Row::Group { key, .. } if key == "videos"));
+    }
+
+    #[test]
+    fn groups_by_file_type() {
+        let i = sample_index(NOW);
+        let g = groups(&run(&i, &query(Scope::Groups { by: GroupBy::FileType })));
+        assert_eq!(
+            g,
+            vec![
+                ("js".to_string(), 100, 1),
+                ("json".to_string(), 1, 1),
+                ("mp4".to_string(), 800, 2),
+                ("png".to_string(), 50, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_by_age_band() {
+        let i = sample_index(NOW);
+        let g = groups(&run(&i, &query(Scope::Groups { by: GroupBy::AgeBand })));
+        assert_eq!(
+            g,
+            vec![
+                ("older".to_string(), 300, 1),
+                ("oneToThreeYears".to_string(), 100, 1),
+                ("thisMonth".to_string(), 501, 2),
+                ("thisYear".to_string(), 50, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_by_owner() {
+        let i = sample_index(NOW);
+        let page = run(&i, &query(Scope::Groups { by: GroupBy::Owner }));
+        assert_eq!(groups(&page), vec![("".to_string(), 850, 3), ("app".to_string(), 101, 2)]);
+        let unknown = page.rows.iter().find(|r| matches!(r, Row::Group { key, .. } if key.is_empty())).unwrap();
+        assert!(matches!(unknown, Row::Group { label, .. } if label == "Unknown"));
+    }
+
+    #[test]
+    fn a_group_key_opens_the_group_as_a_filter() {
+        let i = sample_index(NOW);
+        let with = |filter: Filter| names(&run(&i, &Query { filter, ..query(Scope::Files) }));
+        assert_eq!(with(Filter { owner: Some("app".into()), ..Filter::default() }), vec!["index.js", "package.json"]);
+        assert_eq!(with(Filter { owner: Some(String::new()), ..Filter::default() }).len(), 3);
+        assert_eq!(with(Filter { file_type: Some("mp4".into()), ..Filter::default() }), vec!["holiday.mp4", "old.mp4"]);
+        assert_eq!(with(Filter { age_band: Some(AgeBand::Older), ..Filter::default() }), vec!["old.mp4"]);
+        assert_eq!(with(Filter { category: Some(Category::Images), ..Filter::default() }), vec!["pic.png"]);
+    }
+
+    #[test]
+    fn text_matches_a_folder_above() {
+        let i = sample_index(NOW);
+        let text = |t: &str| Filter { text: Some(t.into()), ..Filter::default() };
+        assert_eq!(run(&i, &Query { filter: text("MEDIA"), ..query(Scope::Files) }).total, 3);
+        assert_eq!(names(&run(&i, &Query { filter: text("holi"), ..query(Scope::Files) })), vec!["holiday.mp4"]);
+        assert_eq!(run(&i, &Query { filter: text("node_modules"), ..query(Scope::Files) }).total, 1);
+        assert_eq!(run(&i, &Query { filter: text("   "), ..query(Scope::Files) }).total, 5);
+        // in a folder view the text matches the row's own name
+        let root = Scope::Children { parent: i.root() };
+        assert_eq!(names(&run(&i, &Query { filter: text("Cod"), ..query(root) })), vec!["code"]);
+    }
+
+    #[test]
+    fn min_size_and_modified_range() {
+        let i = sample_index(NOW);
+        let big = Filter { min_size: Some(100), ..Filter::default() };
+        assert_eq!(names(&run(&i, &Query { filter: big, ..query(Scope::Files) })), vec!["holiday.mp4", "old.mp4", "index.js"]);
+        let recent = Filter { modified: Some((NOW - 30 * DAY, NOW)), ..Filter::default() };
+        assert_eq!(names(&run(&i, &Query { filter: recent, ..query(Scope::Files) })), vec!["holiday.mp4", "package.json"]);
+        let made = Filter { created: Some((NOW - 350 * DAY, NOW - 250 * DAY)), ..Filter::default() };
+        assert_eq!(names(&run(&i, &Query { filter: made, ..query(Scope::Files) })), vec!["pic.png"]);
+    }
+
+    #[test]
+    fn limit_is_capped_at_500() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", (0..600).map(|n| file(&format!("f{n}.bin"), n + 1, n)).collect());
+        let i = t.finish(&[]);
+        let page = run(&i, &Query { limit: 10_000, ..query(Scope::Files) });
+        assert_eq!((page.rows.len(), page.total), (500, 600));
+    }
+
+    #[test]
+    fn a_changed_query_is_not_answered_from_the_cache() {
+        let i = sample_index(NOW);
+        let mut engine = QueryEngine::new();
+        let by_size = Query { limit: 1, ..query(Scope::Files) };
+        assert_eq!(names(&engine.run(&i, &by_size, NOW)), vec!["holiday.mp4"]);
+        assert_eq!(names(&engine.run(&i, &Query { offset: 1, ..by_size.clone() }, NOW)), vec!["old.mp4"]);
+        let smallest = Query { descending: false, ..by_size };
+        assert_eq!(names(&engine.run(&i, &smallest, NOW)), vec!["package.json"]);
+    }
+
+    #[test]
+    fn unknown_folder_gives_an_empty_page() {
+        let i = sample_index(NOW);
+        let page = run(&i, &query(Scope::Children { parent: NodeId(9_999) }));
+        assert_eq!((page.total, page.rows.len()), (0, 0));
+    }
+
+    #[test]
+    fn the_wire_format_is_camel_case_and_tagged() {
+        let q: Query = serde_json::from_str(
+            r#"{"scope":{"kind":"children","parent":0},"sort":"itemCount","descending":true,"offset":0,"limit":50}"#,
+        )
+        .unwrap();
+        assert_eq!(q.scope, Scope::Children { parent: NodeId(0) });
+        assert_eq!(q.filter, Filter::default());
+        let q: Query = serde_json::from_str(
+            r#"{"scope":{"kind":"groups","by":"fileType"},"filter":{"fileType":"mp4","minSize":5,"ageBand":"oneToThreeYears","modified":[1,2]},"sort":"size","descending":false,"offset":0,"limit":1}"#,
+        )
+        .unwrap();
+        assert_eq!(q.scope, Scope::Groups { by: GroupBy::FileType });
+        assert_eq!(q.filter.modified, Some((1, 2)));
+        assert_eq!(q.filter.age_band, Some(AgeBand::OneToThreeYears));
+
+        let i = sample_index(NOW);
+        let item = serde_json::to_value(&run(&i, &query(Scope::Files)).rows[0]).unwrap();
+        assert_eq!((item["row"].as_str(), item["kind"].as_str()), (Some("item"), Some("file")));
+        assert_eq!(item["diskSize"], 500);
+        let group = serde_json::to_value(&run(&i, &query(Scope::Groups { by: GroupBy::Category })).rows[0]).unwrap();
+        assert_eq!((group["row"].as_str(), group["key"].as_str()), (Some("group"), Some("videos")));
+        assert_eq!(group["diskSize"], 800);
+    }
+
+    #[test]
+    #[ignore = "slow in a debug build: cargo test -p memoger-core --release query -- --ignored"]
+    fn five_million_files_answer_within_a_second() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", (0..50_000).map(|d| dir(&format!("d{d}"), 0)).collect());
+        let mut id = 1u64;
+        for d in 0..50_000 {
+            let files = (0..100)
+                .map(|f| {
+                    id += 1;
+                    file(&format!("file-{f}.bin"), id, id.wrapping_mul(2_654_435_761) % 1_000_000)
+                })
+                .collect();
+            t.list(&format!(r"C:\d{d}"), files);
+        }
+        let i = t.finish(&[]);
+        assert_eq!(i.totals().files, 5_000_000);
+
+        let mut engine = QueryEngine::new();
+        let q = Query { limit: 200, ..query(Scope::Files) };
+        let started = std::time::Instant::now();
+        let first = engine.run(&i, &q, NOW);
+        let first_took = started.elapsed();
+        let started = std::time::Instant::now();
+        let second = engine.run(&i, &Query { offset: 200, ..q }, NOW);
+        let second_took = started.elapsed();
+        println!("first page {first_took:?}, second page {second_took:?}");
+        assert_eq!((first.total, first.rows.len(), second.rows.len()), (5_000_000, 200, 200));
+        assert!(first_took.as_millis() < 1_000, "first page took {first_took:?}");
+        assert!(second_took.as_millis() < 50, "second page took {second_took:?}");
+    }
+}
