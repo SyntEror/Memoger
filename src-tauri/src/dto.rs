@@ -34,6 +34,8 @@ pub struct ScanProgress {
 pub struct Summary {
     pub scan: u32,
     pub root: String,
+    /// The item the scan starts at; the list opens on its children.
+    pub root_node: u32,
     pub whole_drive: bool,
     pub totals: Totals,
     /// Only for a whole drive: what Windows says is used against what the scan found.

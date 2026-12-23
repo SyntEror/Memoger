@@ -102,6 +102,7 @@ pub fn get_summary(state: &AppState) -> Result<Summary, AppError> {
     Ok(Summary {
         scan: loaded.id,
         root: loaded.root.to_string_lossy().into_owned(),
+        root_node: loaded.index.root().0,
         whole_drive: loaded.whole_drive,
         totals,
         reconciliation,
@@ -229,6 +230,7 @@ mod tests {
         let (s, scan) = loaded();
         let summary = get_summary(&s).unwrap();
         assert_eq!((summary.scan, summary.root.as_str(), summary.whole_drive), (scan, r"C:\", true));
+        assert_eq!(summary.root_node, sample_index(NOW).root().0, "the interface starts its list at this item");
         assert_eq!(summary.totals.disk_bytes, 951);
         let r = summary.reconciliation.expect("a whole-drive scan is reconciled");
         assert_eq!(r.scanned, 951);

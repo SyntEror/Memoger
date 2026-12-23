@@ -1,0 +1,501 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 var(--fs-body) / 1.4 var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+  cursor: default;
+}
+
+p,
+ol,
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* Every figure on the screen: condensed DIN, digits of equal width. */
+.fig {
+  font-family: var(--font-figure);
+  font-stretch: 87.5%;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  user-select: text;
+  cursor: text;
+}
+
+/* The small capital labels of a drive's sticker. */
+.label,
+.wordmark {
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+
+/* ---- the window ---------------------------------------------------------------------- */
+
+.app {
+  height: 100%;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: var(--s3);
+  padding: var(--s4);
+}
+
+.top,
+.list,
+.detail {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-l);
+}
+
+/* ---- top strip ----------------------------------------------------------------------- */
+
+.top {
+  padding: var(--s3) var(--s4) var(--s4);
+  display: grid;
+  gap: var(--s2);
+}
+
+.top-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s5);
+  min-height: 40px;
+}
+
+.wordmark {
+  font-family: var(--font-figure);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  color: var(--ink);
+}
+
+.headline {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: var(--s4);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.headline .fig {
+  color: var(--ink);
+  font-size: var(--fs-figure);
+}
+
+.headline .hero {
+  font-size: var(--fs-hero);
+  line-height: 1;
+}
+
+.headline .aside {
+  padding-left: var(--s4);
+  border-left: 1px solid var(--line-strong);
+}
+
+.headline .path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+}
+
+/* A state is never colour alone: a mark and a word. */
+.status {
+  color: var(--alert);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+
+.actions {
+  display: flex;
+  gap: var(--s2);
+  align-self: center;
+}
+
+.button {
+  height: 32px;
+  padding: 0 var(--s4);
+  border: 1px solid var(--ink);
+  border-radius: var(--r-m);
+  background: var(--ink);
+  color: var(--surface);
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity var(--t-fast) var(--ease);
+}
+
+.button:hover {
+  opacity: 0.86;
+}
+
+.button:active {
+  opacity: 0.72;
+}
+
+.button + .button {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.link {
+  border: 0;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
+}
+
+/* Drawn, not typed: arrow and warning glyphs differ from font to font. */
+.caret {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 2px 2px 4px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  transition: transform var(--t-fast) var(--ease);
+}
+
+[aria-expanded="true"] > .caret {
+  transform: translateY(3px) rotate(225deg);
+}
+
+.mark {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-right: 2px;
+  border: 5px solid transparent;
+  border-top-width: 0;
+  border-bottom: 9px solid currentColor;
+}
+
+.link:hover {
+  text-decoration-color: currentColor;
+}
+
+/* The disk's activity light: it flickers like a real one while the scan reads. */
+.led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--led);
+  align-self: center;
+  animation: led 900ms steps(1) infinite;
+}
+
+@keyframes led {
+  0%, 18%, 34%, 61%, 79% { opacity: 1; }
+  12%, 27%, 52%, 70%, 92% { opacity: 0.25; }
+}
+
+/* ---- the drive bar ------------------------------------------------------------------- */
+
+.bar {
+  display: flex;
+  gap: 2px;
+  height: 28px;
+}
+
+.bar-part,
+.bar-free {
+  min-width: 0;
+  flex-basis: 0;
+  border-radius: var(--r-s);
+  transition: flex-grow var(--t-data) linear;
+}
+
+.bar-part {
+  background: var(--cat);
+  color: var(--on-cat);
+  padding: 0 6px;
+  overflow: hidden;
+  font: 600 var(--fs-small) / 28px var(--font-figure);
+  font-variant-numeric: tabular-nums;
+}
+
+.bar-free {
+  background: var(--track);
+}
+
+/* Unaccounted space is hatched: it is there, but nobody can say what it is. */
+.bar-rest {
+  --cat: var(--track);
+  background-image: repeating-linear-gradient(135deg, var(--ink-3) 0 1.5px, transparent 1.5px 6px);
+  background-size: 17px 17px;
+}
+
+.bar-unread {
+  animation: reading 700ms linear infinite;
+}
+
+@keyframes reading {
+  to { background-position: 17px 0; }
+}
+
+.ruler {
+  position: relative;
+  height: 16px;
+  margin-top: calc(var(--s1) * -1);
+  color: var(--ink-3);
+  font: 500 10px / 1 var(--font-figure);
+  font-variant-numeric: tabular-nums;
+}
+
+.tick {
+  position: absolute;
+  top: 0;
+  padding: 6px 0 0 4px;
+  border-left: 1px solid var(--line-strong);
+  white-space: nowrap;
+}
+
+.current {
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- used = found + unaccounted ------------------------------------------------------ */
+
+.equation {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s3);
+}
+
+.term {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+}
+
+.term .fig {
+  font-size: var(--fs-figure);
+}
+
+.operator {
+  font: 600 var(--fs-figure) / 1 var(--font-figure);
+  color: var(--ink-3);
+}
+
+.unaccounted {
+  margin-top: var(--s2);
+  padding: var(--s3);
+  border-radius: var(--r-m);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  display: grid;
+  gap: var(--s2);
+  max-width: 880px;
+}
+
+.paths {
+  max-height: 132px;
+  overflow: hidden auto;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  line-height: 1.6;
+}
+
+.alert {
+  display: flex;
+  gap: var(--s2);
+  align-items: baseline;
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-m);
+  background: var(--alert-wash);
+  color: var(--alert);
+  font-weight: 600;
+}
+
+.alert .link {
+  margin-left: auto;
+  color: inherit;
+}
+
+/* ---- category tiles ------------------------------------------------------------------ */
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--s2);
+}
+
+.tile {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 2px var(--s2);
+  padding: var(--s2) var(--s3);
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  cursor: pointer;
+  transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+
+.tile:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.tile:disabled {
+  cursor: default;
+}
+
+.tile-name {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.key {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--cat);
+}
+
+.tile-size {
+  font-size: var(--fs-figure);
+}
+
+.tile-share {
+  color: var(--ink-2);
+  font: 500 var(--fs-small) / 1 var(--font-figure);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The chosen tile turns to ink. Colour stays with the key. */
+.tile[aria-pressed="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--surface);
+}
+
+.tile[aria-pressed="true"] .tile-name,
+.tile[aria-pressed="true"] .tile-share {
+  color: inherit;
+  opacity: 0.78;
+}
+
+/* ---- the list ------------------------------------------------------------------------ */
+
+.list {
+  min-height: 0;
+  overflow: auto;
+}
+
+.row {
+  position: relative;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: 0 var(--s4);
+  border-bottom: 1px solid var(--line);
+}
+
+.row-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--ink);
+  transition: width var(--t-data) linear;
+}
+
+.row-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-size {
+  font-size: 14px;
+}
+
+.row-share {
+  width: 44px;
+  text-align: right;
+  color: var(--ink-2);
+  font: 500 var(--fs-small) / 1 var(--font-figure);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- the twelve categories ----------------------------------------------------------- */
+
+.cat-system { --cat: var(--cat-system); --on-cat: var(--on-system); }
+.cat-recycleBin { --cat: var(--cat-recycleBin); --on-cat: var(--on-recycleBin); }
+.cat-caches { --cat: var(--cat-caches); --on-cat: var(--on-caches); }
+.cat-games { --cat: var(--cat-games); --on-cat: var(--on-games); }
+.cat-apps { --cat: var(--cat-apps); --on-cat: var(--on-apps); }
+.cat-development { --cat: var(--cat-development); --on-cat: var(--on-development); }
+.cat-videos { --cat: var(--cat-videos); --on-cat: var(--on-videos); }
+.cat-images { --cat: var(--cat-images); --on-cat: var(--on-images); }
+.cat-audio { --cat: var(--cat-audio); --on-cat: var(--on-audio); }
+.cat-documents { --cat: var(--cat-documents); --on-cat: var(--on-documents); }
+.cat-archives { --cat: var(--cat-archives); --on-cat: var(--on-archives); }
+.cat-other { --cat: var(--cat-other); --on-cat: var(--on-other); }
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

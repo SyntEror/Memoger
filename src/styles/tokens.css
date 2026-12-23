@@ -1,0 +1,98 @@
+/* Memoger's design tokens.
+ *
+ * The idea: the label on a hard drive. Condensed DIN figures, small capital labels, and a
+ * plain white label on brushed metal. The frame is ink and grey only; colour is kept for
+ * one job, saying which category a piece of the drive belongs to.
+ *
+ * Fonts are the ones Windows 11 ships. Nothing is fetched.
+ */
+:root {
+  color-scheme: light;
+
+  /* Type. Bahnschrift is Windows' DIN: the face of gauges and labels, used for every figure. */
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-figure: "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  --fs-micro: 11px;
+  --fs-small: 12px;
+  --fs-body: 13px;
+  --fs-figure: 17px;
+  --fs-hero: 30px;
+
+  /* Space, on a 4px step. */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+
+  --r-s: 4px;
+  --r-m: 8px;
+  --r-l: 12px;
+
+  /* Motion. Data moves at the pace the scan reports, 200ms, so the bar grows smoothly. */
+  --t-fast: 120ms;
+  --t-data: 200ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  /* The frame: brushed metal, a white label, ink. */
+  --ground: #e9ecef;
+  --surface: #ffffff;
+  --surface-2: #f3f5f7;
+  --ink: #14171a;
+  --ink-2: #5c6670;
+  --ink-3: #8a939d;
+  --line: rgba(20, 23, 26, 0.1);
+  --line-strong: rgba(20, 23, 26, 0.24);
+  --track: #e3e6ea;
+  --alert: #b3261e;
+  --alert-wash: #fdecea;
+  --led: #e88a00;
+
+  /* The twelve categories, and the text colour that reads on each. Checked with the
+     dataviz palette validator: neighbours in the bar stay apart for colour-blind readers.
+     The greys are context (Windows' own, the bin, the unsorted), not hues. */
+  --cat-system: #4b5560; --on-system: #ffffff;
+  --cat-recycleBin: #8b95a1; --on-recycleBin: #0b0b0b;
+  --cat-caches: #f2a600; --on-caches: #0b0b0b;
+  --cat-games: #ee7fac; --on-games: #0b0b0b;
+  --cat-apps: #257de0; --on-apps: #ffffff;
+  --cat-development: #008a17; --on-development: #ffffff;
+  --cat-videos: #6a4ce2; --on-videos: #ffffff;
+  --cat-images: #f47230; --on-images: #0b0b0b;
+  --cat-audio: #00b894; --on-audio: #0b0b0b;
+  --cat-documents: #1757ac; --on-documents: #ffffff;
+  --cat-archives: #ec4647; --on-archives: #0b0b0b;
+  --cat-other: #aab3bd; --on-other: #0b0b0b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --ground: #131518;
+    --surface: #1c1f23;
+    --surface-2: #24282d;
+    --ink: #eceef0;
+    --ink-2: #9aa3ad;
+    --ink-3: #6f7882;
+    --line: rgba(255, 255, 255, 0.1);
+    --line-strong: rgba(255, 255, 255, 0.26);
+    --track: #2a2e34;
+    --alert: #ff8a80;
+    --alert-wash: #3a1f1d;
+    --led: #ffb020;
+
+    --cat-system: #939da9; --on-system: #0b0b0b;
+    --cat-recycleBin: #6b7480; --on-recycleBin: #ffffff;
+    --cat-caches: #d28e05; --on-caches: #0b0b0b;
+    --cat-games: #e24d8b; --on-games: #0b0b0b;
+    --cat-apps: #338ced; --on-apps: #0b0b0b;
+    --cat-development: #0aac23; --on-development: #0b0b0b;
+    --cat-videos: #9887ef; --on-videos: #0b0b0b;
+    --cat-images: #e76624; --on-images: #0b0b0b;
+    --cat-audio: #00a888; --on-audio: #0b0b0b;
+    --cat-documents: #2370cd; --on-documents: #ffffff;
+    --cat-archives: #eb6263; --on-archives: #0b0b0b;
+    --cat-other: #4d545d; --on-other: #ffffff;
+  }
+}
