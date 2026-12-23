@@ -65,6 +65,7 @@ pub fn parse_epic_item(json: &str) -> Option<(String, PathBuf)> {
 
 fn game_zone(path: PathBuf, name: &str) -> Zone {
     Zone {
+        tool_homes: false,
         path,
         category: Some(Category::Games),
         owner: Some(Owner { name: name.to_owned(), kind: OwnerKind::Game, confirmed: true }),

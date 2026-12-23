@@ -71,6 +71,7 @@ pub fn program_zones(programs: &[InstalledProgram], env: &Env) -> Vec<Zone> {
             let (category, kind) =
                 if is_game { (Category::Games, OwnerKind::Game) } else { (Category::Apps, OwnerKind::Program) };
             specific.then(|| Zone {
+                tool_homes: false,
                 path: location.clone(),
                 category: Some(category),
                 owner: Some(Owner { name: program.name.clone(), kind, confirmed: true }),

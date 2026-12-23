@@ -50,6 +50,8 @@ pub struct NodeInfo {
     pub owner: Option<Owner>,
     /// The file has other hard links in this scan, so its bytes are counted at only one of them.
     pub shared: bool,
+    /// A folder Windows would not let us list: what is inside is not counted.
+    pub unreadable: bool,
     pub link_target: Option<String>,
 }
 
@@ -72,6 +74,8 @@ const KIND_MASK: u8 = 0b0011;
 const SHARED: u8 = 0b0100;
 /// The name is not valid Unicode; the exact one is in `Arena::exact_names`.
 const EXACT_NAME: u8 = 0b1000;
+/// A folder Windows would not let us list.
+const UNREADABLE: u8 = 0b1_0000;
 
 /// One item. Kept at 48 bytes: a scan holds millions.
 #[derive(Clone)]
@@ -107,6 +111,19 @@ impl Node {
     }
 }
 
+/// What a scan knew about one of its folders, for a later scan of that folder alone. The
+/// folders above it (and the project files in them) are out of that scan's sight.
+#[derive(Debug, Clone)]
+pub struct Inherited {
+    category: Option<Category>,
+    owner: Option<Owner>,
+    detect_projects: bool,
+    child_owner: bool,
+    zone_root: bool,
+    tool_homes: bool,
+    in_repo: bool,
+}
+
 /// What a folder passes down to the things inside it.
 #[derive(Clone, Copy)]
 struct Ctx {
@@ -121,6 +138,11 @@ struct Ctx {
     child_owner: bool,
     /// This folder is itself a known location, so it is never a project.
     zone_root: bool,
+    /// A folder directly inside whose name starts with a dot is a tool's own folder.
+    tool_homes: bool,
+    /// Inside a repository (a project with `.git`): a project file further down marks a part
+    /// of it, not a project of its own.
+    in_repo: bool,
 }
 
 struct Dir {
@@ -206,6 +228,9 @@ pub struct IndexBuilder {
     arena: Arena,
     classifier: Classifier,
     owner_ids: HashMap<Owner, u32>,
+    /// Each project's owner and the folder it starts at. A project is its own owner even when
+    /// another has the same name; `finish` tells those apart.
+    project_roots: Vec<(u32, u32)>,
     /// The first name seen for each file id.
     // ponytail: one map entry per file, about 200 MB at five million files; keep only ids seen twice if memory matters
     first_name: HashMap<u64, u32>,
@@ -221,9 +246,49 @@ pub struct IndexBuilder {
 
 impl IndexBuilder {
     pub fn new(root: PathBuf, classifier: Classifier) -> Self {
-        let mut builder = IndexBuilder {
+        let mut builder = Self::empty(root.clone(), classifier);
+        // What the folders above the root say about it, from the drive down.
+        let mut ctx = Ctx {
+            category: None,
+            owner: 0,
+            top: NONE,
+            detect_projects: true,
+            child_owner: false,
+            zone_root: false,
+            tool_homes: false,
+            in_repo: false,
+        };
+        let above: Vec<&Path> = root.ancestors().collect();
+        for path in above.into_iter().rev() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ctx = builder.enter(ctx, path, &name);
+        }
+        builder.push_root(ctx);
+        builder
+    }
+
+    /// Starts a scan of one folder of an earlier scan with what that scan knew about it: a
+    /// scan of the folder alone cannot see the project files in the folders above.
+    pub fn inheriting(root: PathBuf, classifier: Classifier, above: Inherited) -> Self {
+        let mut builder = Self::empty(root, classifier);
+        let owner = above.owner.map_or(0, |owner| builder.intern(owner));
+        builder.push_root(Ctx {
+            category: above.category,
+            owner,
+            top: NONE,
+            detect_projects: above.detect_projects,
+            child_owner: above.child_owner,
+            zone_root: above.zone_root,
+            tool_homes: above.tool_homes,
+            in_repo: above.in_repo,
+        });
+        builder
+    }
+
+    fn empty(root: PathBuf, classifier: Classifier) -> Self {
+        IndexBuilder {
             arena: Arena {
-                root_path: root.clone(),
+                root_path: root,
                 nodes: Vec::new(),
                 dirs: Vec::new(),
                 names: String::new(),
@@ -234,6 +299,7 @@ impl IndexBuilder {
             },
             classifier,
             owner_ids: HashMap::new(),
+            project_roots: Vec::new(),
             first_name: HashMap::new(),
             later_names: Vec::new(),
             files: 0,
@@ -241,16 +307,10 @@ impl IndexBuilder {
             disk_bytes: 0,
             category_bytes: [0; Category::COUNT],
             top_bytes: Vec::new(),
-        };
-        // What the folders above the root say about it, from the drive down. A scan of one
-        // folder cannot see the listings above it, so a project that starts higher up is not seen.
-        let mut ctx =
-            Ctx { category: None, owner: 0, top: NONE, detect_projects: true, child_owner: false, zone_root: false };
-        let above: Vec<&Path> = root.ancestors().collect();
-        for path in above.into_iter().rev() {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ctx = builder.enter(ctx, path, &name);
         }
+    }
+
+    fn push_root(&mut self, ctx: Ctx) {
         let blank = RawEntry {
             name: OsString::new(),
             attributes: 0,
@@ -263,9 +323,9 @@ impl IndexBuilder {
             file_id: 0,
             link_target: None,
         };
-        builder.push_node(NONE, root.as_os_str(), KIND_DIR, ctx.category.unwrap_or(Category::Other), ctx.owner, &blank);
-        builder.push_dir(0, ctx);
-        builder
+        let root = self.arena.root_path.clone();
+        self.push_node(NONE, root.as_os_str(), KIND_DIR, ctx.category.unwrap_or(Category::Other), ctx.owner, &blank);
+        self.push_dir(0, ctx);
     }
 
     pub fn root(&self) -> NodeId {
@@ -281,19 +341,19 @@ impl IndexBuilder {
         let is_root = dir.0 == 0;
 
         let mut ctx = self.arena.dirs[dir_index].ctx;
-        // A repository is always a project of its own. A project file inside a project is a
-        // part of it (a package, a crate), so the project above keeps the name.
+        // The nearest folder with a project file is the project. Inside a repository a project
+        // file marks a part of it (a package, a crate), so the repository keeps the name; only
+        // another repository starts a new project there.
         let holds = |test: &dyn Fn(&str) -> bool| entries.iter().any(|e| e.name.to_str().is_some_and(test));
-        let in_project =
-            ctx.owner.checked_sub(1).is_some_and(|o| self.arena.owners[o as usize].kind == OwnerKind::Project);
-        let starts_project =
-            holds(&|name| name.eq_ignore_ascii_case(".git")) || (!in_project && holds(&|name| is_project_marker(name)));
+        let has_git = holds(&|name| name.eq_ignore_ascii_case(".git"));
+        let starts_project = has_git || (!ctx.in_repo && holds(&|name| is_project_marker(name)));
         if ctx.detect_projects && !ctx.zone_root && !at_drive_root && starts_project {
-            // ponytail: projects with the same folder name share one owner; give Owner a path
-            // when per-project identity is needed
             let name = dir_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ctx.owner = self.intern(Owner { name, kind: OwnerKind::Project, confirmed: true });
+            self.arena.owners.push(Owner { name, kind: OwnerKind::Project, confirmed: true });
+            ctx.owner = self.arena.owners.len() as u32;
+            self.project_roots.push((ctx.owner, dir.0));
             ctx.category = Some(Category::Development);
+            ctx.in_repo = has_git;
             self.arena.dirs[dir_index].ctx = ctx;
             let node = &mut self.arena.nodes[dir.0 as usize];
             node.owner = ctx.owner;
@@ -340,12 +400,13 @@ impl IndexBuilder {
                 id
             } else {
                 let name = entry.name.to_string_lossy();
-                let category = if at_drive_root && SYSTEM_ROOT_FILES.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                    Category::System
+                let (category, owner) = if at_drive_root && SYSTEM_ROOT_FILES.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                    let windows = Owner { name: "Windows".into(), kind: OwnerKind::Windows, confirmed: true };
+                    (Category::System, self.intern(windows))
                 } else {
-                    ctx.category.unwrap_or_else(|| file_type_category(&name))
+                    (ctx.category.unwrap_or_else(|| file_type_category(&name)), ctx.owner)
                 };
-                let id = self.push_node(dir.0, &entry.name, KIND_FILE, category, ctx.owner, &entry);
+                let id = self.push_node(dir.0, &entry.name, KIND_FILE, category, owner, &entry);
                 // A file id of zero means the file system gave none.
                 let counted = if entry.file_id == 0 {
                     entry.disk_size
@@ -375,6 +436,7 @@ impl IndexBuilder {
 
     /// Records a folder Windows would not let us list. Its contents count as unaccounted.
     pub fn mark_unreadable(&mut self, dir: NodeId) {
+        self.arena.nodes[dir.0 as usize].flags |= UNREADABLE;
         self.arena.unreadable.push(dir.0);
     }
 
@@ -430,11 +492,46 @@ impl IndexBuilder {
             }
         }
 
+        // Two projects can have the same folder name, and a project can be named like a
+        // program. Each such project says which folder it sits in, so no two owners are one.
+        let lower = |owner: &Owner| owner.name.to_lowercase();
+        let mut uses: HashMap<String, u32> = HashMap::new();
+        for owner in &self.arena.owners {
+            *uses.entry(lower(owner)).or_default() += 1;
+        }
+        let renamed: Vec<(u32, String, String)> = self
+            .project_roots
+            .iter()
+            .filter(|(owner, _)| uses[&lower(&self.arena.owners[*owner as usize - 1])] > 1)
+            .map(|&(owner, node)| {
+                let name = &self.arena.owners[owner as usize - 1].name;
+                let parent = self.arena.path(node).parent().map(Path::to_path_buf).unwrap_or_default();
+                let folder = parent.file_name().unwrap_or(parent.as_os_str()).to_string_lossy().into_owned();
+                (owner, format!("{name} ({folder})"), format!("{name} ({})", parent.display()))
+            })
+            .collect();
+        let mut short_uses: HashMap<String, u32> = HashMap::new();
+        for (_, short, _) in &renamed {
+            *short_uses.entry(short.to_lowercase()).or_default() += 1;
+        }
+        for (owner, short, full) in renamed {
+            // The folder's name is enough unless two of them share that as well.
+            let unique = short_uses[&short.to_lowercase()] == 1;
+            self.arena.owners[owner as usize - 1].name = if unique { short } else { full };
+        }
+
         // Children always have higher ids than their parent, so one pass from the end sees
         // every folder after everything inside it.
         for id in (0..self.arena.nodes.len()).rev() {
             let node = &self.arena.nodes[id];
             let (kind, parent, logical, category) = (node.kind(), node.parent, node.logical_size, node.category);
+            let opened = node.accessed;
+            if parent != NONE && kind != NodeKind::Link {
+                // A folder was last opened when the newest file inside it was.
+                let above = &mut self.arena.nodes[parent as usize];
+                above.accessed = above.accessed.max(opened);
+            }
+            let node = &self.arena.nodes[id];
             match kind {
                 NodeKind::Link => {}
                 NodeKind::File => {
@@ -484,31 +581,41 @@ impl IndexBuilder {
 
     /// What `path` (a folder named `name`, inside a folder with `parent`) passes down.
     fn enter(&mut self, parent: Ctx, path: &Path, name: &str) -> Ctx {
-        let zone = self.classifier.zone_at(path).map(|z| (z.category, z.owner.clone(), z.child_owner));
+        let zone = self.classifier.zone_at(path).map(|z| (z.category, z.owner.clone(), z.child_owner, z.tool_homes));
         match zone {
-            Some((category, owner, child_owner)) => Ctx {
+            Some((category, owner, child_owner, tool_homes)) => Ctx {
                 category,
                 owner: owner.map_or(0, |o| self.intern(o)),
                 top: parent.top,
                 detect_projects: category.is_none(),
                 child_owner,
                 zone_root: true,
+                tool_homes,
+                in_repo: false,
             },
-            None => Ctx {
-                category: parent.category,
-                owner: if parent.child_owner {
-                    // By name only: a folder in a games library is a game, any other a program.
-                    let kind =
-                        if parent.category == Some(Category::Games) { OwnerKind::Game } else { OwnerKind::Program };
-                    self.intern(Owner { name: name.to_owned(), kind, confirmed: false })
-                } else {
-                    parent.owner
-                },
-                top: parent.top,
-                detect_projects: parent.detect_projects && !PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name)),
-                child_owner: false,
-                zone_root: false,
-            },
+            None => {
+                // `.bun`, `.vscode`: a tool's own folder, whatever project files it holds.
+                let tool_home = parent.tool_homes && name.starts_with('.');
+                Ctx {
+                    category: parent.category,
+                    owner: if parent.child_owner || tool_home {
+                        // By name only: a folder in a games library is a game, any other a program.
+                        let kind =
+                            if parent.category == Some(Category::Games) { OwnerKind::Game } else { OwnerKind::Program };
+                        self.intern(Owner { name: name.to_owned(), kind, confirmed: false })
+                    } else {
+                        parent.owner
+                    },
+                    top: parent.top,
+                    detect_projects: parent.detect_projects
+                        && !tool_home
+                        && !PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name)),
+                    child_owner: false,
+                    zone_root: false,
+                    tool_homes: false,
+                    in_repo: parent.in_repo,
+                }
+            }
         }
     }
 
@@ -547,7 +654,9 @@ impl IndexBuilder {
             dir: NONE,
             created: seconds(entry.created_ms),
             modified: seconds(entry.modified_ms),
-            accessed: seconds(entry.accessed_ms),
+            // Listing a folder makes Windows stamp it as opened now; `finish` gives it the date
+            // of the newest file inside instead.
+            accessed: if kind == KIND_DIR { 0 } else { seconds(entry.accessed_ms) },
             name_len: (self.arena.names.len() - name_off as usize) as u16,
             flags,
             category: category as u8,
@@ -593,7 +702,23 @@ impl Index {
             category: node.category(),
             owner: self.owner(node).cloned(),
             shared: node.flags & SHARED != 0,
+            unreadable: node.flags & UNREADABLE != 0,
             link_target: self.arena.link_targets.get(&id.0).cloned(),
+        })
+    }
+
+    /// What a folder of this scan passes on to a scan of that folder alone.
+    pub fn inherited(&self, id: NodeId) -> Option<Inherited> {
+        let node = self.arena.nodes.get(id.0 as usize)?;
+        let ctx = self.arena.dirs.get(node.dir as usize)?.ctx;
+        Some(Inherited {
+            category: ctx.category,
+            owner: ctx.owner.checked_sub(1).map(|i| self.arena.owners[i as usize].clone()),
+            detect_projects: ctx.detect_projects,
+            child_owner: ctx.child_owner,
+            zone_root: ctx.zone_root,
+            tool_homes: ctx.tool_homes,
+            in_repo: ctx.in_repo,
         })
     }
 
@@ -671,7 +796,7 @@ mod tests {
 
     fn zone(path: &str, category: Option<Category>, owner: Option<(&str, OwnerKind)>, child_owner: bool) -> Zone {
         let owner = owner.map(|(name, kind)| Owner { name: name.into(), kind, confirmed: true });
-        Zone { path: path.into(), category, owner, child_owner }
+        Zone { path: path.into(), category, owner, child_owner, tool_homes: false }
     }
 
     fn info(index: &Index, path: &str) -> NodeInfo {
@@ -810,10 +935,10 @@ mod tests {
     }
 
     #[test]
-    fn a_package_inside_a_project_belongs_to_that_project() {
+    fn a_package_inside_a_repository_belongs_to_that_repository() {
         let mut t = Tree::new(r"C:\", vec![]);
         t.list(r"C:\", vec![dir("mono", 1)]);
-        t.list(r"C:\mono", vec![file("package.json", 2, 1), dir("packages", 3), dir("src-tauri", 7)]);
+        t.list(r"C:\mono", vec![dir(".git", 9), file("package.json", 2, 1), dir("packages", 3), dir("src-tauri", 7)]);
         t.list(r"C:\mono\packages", vec![dir("web", 4)]);
         t.list(r"C:\mono\packages\web", vec![file("package.json", 5, 1), file("index.ts", 6, 4)]);
         t.list(r"C:\mono\src-tauri", vec![file("Cargo.toml", 8, 1)]);
@@ -836,6 +961,126 @@ mod tests {
         assert_eq!(owner_name(&i, r"C:\work\package.json").as_deref(), Some("work"));
         assert_eq!(owner_name(&i, r"C:\work\shop\readme.md").as_deref(), Some("shop"));
         assert_eq!(owner_name(&i, r"C:\work\shop\api\Cargo.toml").as_deref(), Some("shop"));
+    }
+
+    #[test]
+    fn outside_a_repository_the_nearest_project_file_wins() {
+        // A package.json left in a folder of projects by accident must not swallow them.
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("work", 1)]);
+        t.list(r"C:\work", vec![file("package.json", 2, 1), dir("shop", 3), dir("notes", 6)]);
+        t.list(r"C:\work\shop", vec![file("pyproject.toml", 4, 1), file("main.py", 5, 1)]);
+        t.list(r"C:\work\notes", vec![file("todo.txt", 7, 1)]);
+        let i = t.finish(&[]);
+        assert_eq!(owner_name(&i, r"C:\work\shop\main.py").as_deref(), Some("shop"));
+        assert_eq!(owner_name(&i, r"C:\work\notes\todo.txt").as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn projects_with_the_same_folder_name_are_told_apart() {
+        let mut t = Tree::new(r"C:\", vec![zone(r"C:\Program Files", Some(Category::Apps), None, true)]);
+        t.list(r"C:\", vec![dir("a", 1), dir("b", 2), dir("Program Files", 7), dir("solo", 9), dir("only", 12)]);
+        t.list(r"C:\a", vec![dir("api", 3)]);
+        t.list(r"C:\b", vec![dir("api", 4)]);
+        t.list(r"C:\a\api", vec![file("package.json", 5, 1)]);
+        t.list(r"C:\b\api", vec![file("package.json", 6, 1)]);
+        // a program with the name of a project
+        t.list(r"C:\Program Files", vec![dir("solo", 8)]);
+        t.list(r"C:\Program Files\solo", vec![file("x.exe", 10, 1)]);
+        t.list(r"C:\solo", vec![file("go.mod", 11, 1)]);
+        t.list(r"C:\only", vec![file("go.mod", 13, 1)]);
+        let i = t.finish(&[]);
+        assert_eq!(owner_name(&i, r"C:\a\api\package.json").as_deref(), Some("api (a)"));
+        assert_eq!(owner_name(&i, r"C:\b\api\package.json").as_deref(), Some("api (b)"));
+        assert_eq!(owner_name(&i, r"C:\solo\go.mod").as_deref(), Some(r"solo (C:\)"));
+        assert_eq!(owner_name(&i, r"C:\Program Files\solo\x.exe").as_deref(), Some("solo"));
+        assert_eq!(owner_name(&i, r"C:\only\go.mod").as_deref(), Some("only"), "a name used once stays as it is");
+    }
+
+    #[test]
+    fn a_tool_folder_in_the_profile_is_not_a_project() {
+        // .bun, .cache, .vscode: tools keep whole packages there, project files included.
+        let mut profile = zone(r"C:\Users\b", None, None, false);
+        profile.tool_homes = true;
+        let mut t = Tree::new(r"C:\", vec![profile]);
+        t.list(r"C:\", vec![dir("Users", 1)]);
+        t.list(r"C:\Users", vec![dir("b", 2)]);
+        t.list(r"C:\Users\b", vec![dir(".bun", 3), dir("code", 6)]);
+        t.list(r"C:\Users\b\.bun", vec![dir("pkg", 4)]);
+        t.list(r"C:\Users\b\.bun\pkg", vec![dir(".git", 8), file("package.json", 5, 1)]);
+        t.list(r"C:\Users\b\code", vec![file("package.json", 7, 1)]);
+        let i = t.finish(&[]);
+        assert_eq!(
+            info(&i, r"C:\Users\b\.bun\pkg\package.json").owner,
+            Some(Owner { name: ".bun".into(), kind: OwnerKind::Program, confirmed: false })
+        );
+        assert_eq!(owner_name(&i, r"C:\Users\b\code\package.json").as_deref(), Some("code"));
+    }
+
+    #[test]
+    fn files_windows_keeps_at_the_drive_root_belong_to_windows() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![file("pagefile.sys", 1, 100), file("notes.txt", 2, 1)]);
+        let i = t.finish(&[]);
+        assert_eq!(
+            info(&i, r"C:\pagefile.sys").owner,
+            Some(Owner { name: "Windows".into(), kind: OwnerKind::Windows, confirmed: true })
+        );
+        assert_eq!(owner_name(&i, r"C:\notes.txt"), None);
+    }
+
+    #[test]
+    fn a_folder_was_last_opened_when_the_newest_file_inside_was() {
+        // Listing a folder makes Windows stamp it as opened now, so its own date says nothing.
+        let opened = |entry: RawEntry, ms: i64| RawEntry { accessed_ms: ms, ..entry };
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![opened(dir("docs", 1), 9_000_000)]);
+        t.list(
+            r"C:\docs",
+            vec![opened(file("a.txt", 2, 1), 1_000_000), opened(dir("old", 3), 9_000_000), opened(dir("empty", 5), 9_000_000)],
+        );
+        t.list(r"C:\docs\old", vec![opened(file("b.txt", 4, 1), 2_000_000)]);
+        t.list(r"C:\docs\empty", vec![]);
+        let i = t.finish(&[]);
+        assert_eq!(info(&i, r"C:\docs").accessed_ms, 2_000_000);
+        assert_eq!(info(&i, r"C:\docs\old").accessed_ms, 2_000_000);
+        assert_eq!(info(&i, r"C:\docs\empty").accessed_ms, 0);
+        assert_eq!(info(&i, r"C:\docs\a.txt").accessed_ms, 1_000_000);
+    }
+
+    #[test]
+    fn a_folder_that_refused_access_says_so() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("locked", 1), dir("open", 2)]);
+        let locked = t.dir_id(r"C:\locked");
+        t.builder.mark_unreadable(locked);
+        t.list(r"C:\open", vec![]);
+        let i = t.finish(&[]);
+        assert!(info(&i, r"C:\locked").unreadable);
+        assert!(!info(&i, r"C:\open").unreadable);
+    }
+
+    #[test]
+    fn a_folder_scanned_alone_keeps_the_project_it_is_in() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("app", 1)]);
+        t.list(r"C:\app", vec![dir(".git", 2), dir("src", 3)]);
+        t.list(r"C:\app\src", vec![file("main.rs", 4, 5)]);
+        let whole = t.finish(&[]);
+        let above = whole.inherited(find(&whole, r"C:\app\src")).unwrap();
+        assert!(whole.inherited(find(&whole, r"C:\app\src\main.rs")).is_none(), "only a folder can be scanned");
+
+        // The marker (.git) is above the folder, where a scan of the folder alone cannot see it.
+        let mut alone = IndexBuilder::inheriting(r"C:\app\src".into(), Classifier::new(vec![]), above);
+        let root = alone.root();
+        let walk = alone.add_listing(root, vec![file("main.rs", 4, 5), dir("tool", 6)]);
+        alone.add_listing(walk[0].0, vec![file("Cargo.toml", 7, 1)]);
+        let i = alone.finish(&[]);
+        let main = info(&i, r"C:\app\src\main.rs");
+        assert_eq!(main.owner.map(|o| (o.name, o.kind)), Some(("app".to_string(), OwnerKind::Project)));
+        assert_eq!(main.category, Category::Development);
+        assert_eq!(owner_name(&i, r"C:\app\src").as_deref(), Some("app"));
+        assert_eq!(owner_name(&i, r"C:\app\src\tool\Cargo.toml").as_deref(), Some("app"), "still inside the repository");
     }
 
     #[test]

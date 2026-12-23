@@ -53,7 +53,8 @@ use OwnerKind::{Program, ToolCache};
 /// its documentation calls a cache are `ToolCache`.
 #[rustfmt::skip]
 const TABLE: &[Row] = &[
-    // The user profile itself: nothing is known, but it is never a project folder.
+    // The user profile itself: nothing is known, but it is never a project folder, and a
+    // dot-folder directly inside it is a tool's own.
     Row { base: User, sub: "", category: None, owner: None, child_owner: false },
 
     row(Windows, "", System, "Windows", OwnerKind::Windows),
@@ -105,6 +106,10 @@ const TABLE: &[Row] = &[
     row(Local, "Yarn", Development, "Yarn", Program),
     row(Local, r"Yarn\Cache", Development, "Yarn", ToolCache),
     row(Local, r"Yarn\Berry\cache", Development, "Yarn", ToolCache),
+    // https://bun.sh/docs/install/cache (the folder around it is bun's own, by the dot-folder rule)
+    row(User, r".bun\install\cache", Development, "Bun", ToolCache),
+    // https://go.dev/ref/mod#module-cache (GOMODCACHE defaults to %USERPROFILE%\go\pkg\mod)
+    row(User, r"go\pkg\mod", Development, "Go modules", ToolCache),
     // https://pip.pypa.io/en/stable/topics/caching/
     row(Local, "pip", Development, "pip", Program),
     row(Local, r"pip\Cache", Development, "pip", ToolCache),
@@ -160,6 +165,7 @@ pub fn known_zones(env: &Env) -> Vec<Zone> {
                 category: row.category,
                 owner: row.owner.map(|(name, kind)| Owner { name: name.into(), kind, confirmed: true }),
                 child_owner: row.child_owner,
+                tool_homes: matches!(row.base, User) && row.sub.is_empty(),
             });
         }
     }
@@ -178,6 +184,19 @@ mod tests {
 
     fn find<'a>(zones: &'a [Zone], path: &str) -> &'a Zone {
         zones.iter().find(|z| z.path == Path::new(path)).unwrap_or_else(|| panic!("no zone for {path}"))
+    }
+
+    #[test]
+    fn tool_folders_in_the_profile_are_known() {
+        let env = Env::fake(r"C:\", r"C:\Users\b");
+        let z = known_zones(&env);
+        assert!(find(&z, r"C:\Users\b").tool_homes, "dot-folders in the profile are tool homes");
+        assert!(!find(&z, r"C:\Users\b\Downloads").tool_homes);
+        for cache in [r"C:\Users\b\.bun\install\cache", r"C:\Users\b\go\pkg\mod"] {
+            let zone = find(&z, cache);
+            assert_eq!(zone.category, Some(Category::Development), "{cache}");
+            assert_eq!(zone.owner.as_ref().unwrap().kind, OwnerKind::ToolCache, "{cache}");
+        }
     }
 
     #[test]

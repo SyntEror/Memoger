@@ -40,6 +40,8 @@ pub struct Summary {
     pub totals: Totals,
     /// Only for a whole drive: what Windows says is used against what the scan found.
     pub reconciliation: Option<Reconciliation>,
+    /// Folders Windows would not let us list, for any scan: what is inside is not counted.
+    pub unreadable: Vec<String>,
     /// Size and free space of the drive the scan is on, read when the scan finished.
     pub drive_total: u64,
     pub drive_free: u64,

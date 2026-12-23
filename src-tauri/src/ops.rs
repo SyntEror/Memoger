@@ -50,13 +50,13 @@ pub fn start_scan(
     let _running = Running(&state.scanning);
     state.cancel.store(false, Ordering::SeqCst);
 
-    let (path, whole_drive) = match root {
+    let (path, whole_drive, above) = match root {
         ScanRoot::Drive { letter } => {
             let letter = letter.to_ascii_uppercase();
             if !fixed_ntfs_drives().iter().any(|drive| drive.letter == letter) {
                 return Err(AppError::NotFound);
             }
-            (PathBuf::from(format!("{letter}:\\")), true)
+            (PathBuf::from(format!("{letter}:\\")), true, None)
         }
         ScanRoot::Folder { item } => {
             let mut guard = state.lock();
@@ -65,7 +65,8 @@ pub fn start_scan(
             if info.kind != NodeKind::Dir {
                 return Err(AppError::NotAFolder);
             }
-            (loaded.index.path(info.id).ok_or(AppError::NotFound)?, false)
+            // The folders above (and any project file in them) are out of the new scan's sight.
+            (loaded.index.path(info.id).ok_or(AppError::NotFound)?, false, loaded.index.inherited(info.id))
         }
     };
 
@@ -78,7 +79,7 @@ pub fn start_scan(
         &path,
         Classifier::new(detect_zones(&env)),
         &shared_stores(&env),
-        &ScanOptions::default(),
+        &ScanOptions { above, ..ScanOptions::default() },
         &state.cancel,
         &mut |totals, current| {
             on_progress(ScanProgress { totals: totals.clone(), current: current.to_string_lossy().into_owned() })
@@ -99,9 +100,10 @@ pub fn get_summary(state: &AppState) -> Result<Summary, AppError> {
     let guard = state.lock();
     let loaded = guard.as_ref().ok_or(AppError::NoScan)?;
     let totals = loaded.index.totals();
-    let reconciliation = loaded.whole_drive.then(|| {
-        reconcile(loaded.drive_total.saturating_sub(loaded.drive_free), totals.disk_bytes, loaded.index.unreadable())
-    });
+    let unreadable = loaded.index.unreadable();
+    let reconciliation = loaded
+        .whole_drive
+        .then(|| reconcile(loaded.drive_total.saturating_sub(loaded.drive_free), totals.disk_bytes, unreadable.clone()));
     Ok(Summary {
         scan: loaded.id,
         root: loaded.root.to_string_lossy().into_owned(),
@@ -109,6 +111,7 @@ pub fn get_summary(state: &AppState) -> Result<Summary, AppError> {
         whole_drive: loaded.whole_drive,
         totals,
         reconciliation,
+        unreadable: unreadable.iter().map(|path| path.to_string_lossy().into_owned()).collect(),
         drive_total: loaded.drive_total,
         drive_free: loaded.drive_free,
         last_access_recorded: loaded.last_access_recorded,
@@ -335,6 +338,39 @@ mod tests {
         let result = start_scan(&s, ScanRoot::Folder { item: sub }, &mut quiet());
         assert!(matches!(result, Err(AppError::Io { .. })));
         assert_eq!(get_summary(&s).unwrap().scan, first);
+    }
+
+    #[test]
+    fn a_folder_scanned_alone_keeps_the_project_it_belongs_to() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join(r"src\deep")).unwrap();
+        std::fs::create_dir(t.path().join(".git")).unwrap();
+        std::fs::write(t.path().join(r"src\deep\main.rs"), b"fn main() {}").unwrap();
+        let index = scan(t.path(), Classifier::new(vec![]), &[], &ScanOptions::default(), &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap();
+        let s = AppState::new();
+        let first = s.load(index, t.path().to_path_buf(), false);
+        // The .git that makes this a project is above `src`, out of sight of a scan of `src`.
+        let second = start_scan(&s, ScanRoot::Folder { item: child(&s, first, "src") }, &mut quiet()).unwrap();
+        let page = query_rows(&s, second, files_query()).unwrap();
+        let memoger_core::query::Row::Item(file) = &page.rows[0] else { panic!("expected a file") };
+        let owner = file.owner.clone().expect("the file lost its owner");
+        assert_eq!(owner.name, t.path().file_name().unwrap().to_string_lossy());
+        assert_eq!(owner.kind, memoger_core::zone::OwnerKind::Project);
+    }
+
+    #[test]
+    fn a_folder_scan_also_lists_the_folders_that_refused_access() {
+        use memoger_core::fixtures::{Tree, dir};
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("locked", 1)]);
+        let locked = t.dir_id(r"C:\locked");
+        t.builder.mark_unreadable(locked);
+        let s = AppState::new();
+        s.load(t.finish(&[]), r"C:\".into(), false);
+        let summary = get_summary(&s).unwrap();
+        assert!(summary.reconciliation.is_none());
+        assert_eq!(summary.unreadable, vec![r"C:\locked".to_string()]);
     }
 
     #[test]

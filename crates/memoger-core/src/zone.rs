@@ -40,6 +40,9 @@ pub struct Zone {
     pub owner: Option<Owner>,
     /// Each folder directly inside is its own program, by name only (not confirmed).
     pub child_owner: bool,
+    /// A folder directly inside whose name starts with a dot is a tool's own folder (`.bun`,
+    /// `.vscode`): it is that tool's by name, and nothing in it is a project.
+    pub tool_homes: bool,
 }
 
 /// The folders of this Windows installation and this user.
@@ -171,7 +174,7 @@ mod tests {
     use std::path::Path;
 
     fn zone(path: &str, category: Option<Category>) -> Zone {
-        Zone { path: path.into(), category, owner: None, child_owner: false }
+        Zone { path: path.into(), category, owner: None, child_owner: false, tool_homes: false }
     }
 
     #[test]

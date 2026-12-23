@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::index::{Index, IndexBuilder, NodeId, Totals};
+use crate::index::{Index, IndexBuilder, Inherited, NodeId, Totals};
 use crate::winfs::{RawEntry, read_dir_raw};
 use crate::zone::Classifier;
 
@@ -17,6 +17,8 @@ pub struct ScanOptions {
     pub threads: usize,
     /// The shortest time between two progress reports.
     pub progress_every: Duration,
+    /// For a scan of one folder of an earlier scan: what that scan knew about the folder.
+    pub above: Option<Inherited>,
 }
 
 impl Default for ScanOptions {
@@ -24,6 +26,7 @@ impl Default for ScanOptions {
         ScanOptions {
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
             progress_every: Duration::from_millis(200),
+            above: None,
         }
     }
 }
@@ -74,7 +77,10 @@ pub fn scan_with(
         .build()
         .map_err(|e| ScanError::RootUnreadable(io::Error::other(e)))?;
 
-    let mut builder = IndexBuilder::new(root.clone(), classifier);
+    let mut builder = match &opts.above {
+        Some(above) => IndexBuilder::inheriting(root.clone(), classifier, above.clone()),
+        None => IndexBuilder::new(root.clone(), classifier),
+    };
     let mut cancelled = false;
 
     // The closure runs on this thread; only the spawned reads run on the pool.
