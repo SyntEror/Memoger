@@ -15,8 +15,8 @@
         "title": "Memoger",
         "width": 1280,
         "height": 820,
-        "minWidth": 960,
-        "minHeight": 600
+        "minWidth": 1000,
+        "minHeight": 700
       }
     ],
     "security": {

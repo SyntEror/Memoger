@@ -25,9 +25,9 @@ export function CategoryTiles({ bytes, whole, active, disabled, onPick }: Props)
           disabled={disabled}
           onClick={() => onPick(active === category ? null : category)}
         >
-          <span className="tile-name">
+          <span className="tile-name" title={CATEGORY_LABEL[category]}>
             <span className="key" aria-hidden="true" />
-            {CATEGORY_LABEL[category]}
+            <span>{CATEGORY_LABEL[category]}</span>
           </span>
           <span className="tile-size fig">{formatBytes(bytes[i] ?? 0)}</span>
           <span className="tile-share">{share(bytes[i] ?? 0, whole)}</span>

@@ -1,3 +1,7 @@
 [workspace]
 members = ["src-tauri", "crates/memoger-core"]
 resolver = "2"
+
+# Unoptimized, the scanner and the query engine are too slow to try out on a real drive.
+[profile.dev.package.memoger-core]
+opt-level = 3
