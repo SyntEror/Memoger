@@ -1,0 +1,912 @@
+//! The in-memory index of one scan.
+//!
+//! Every folder, file and link is one small node in a flat list, so millions fit in memory.
+//! `IndexBuilder` takes directory listings in any order (a folder's listing always comes
+//! after its parent's), classifies each entry as it arrives and keeps running totals.
+//! `finish` settles hard links, so each file's bytes are counted once, and sums every folder.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::category::{Category, file_type_category};
+use crate::winfs::RawEntry;
+use crate::zone::{Classifier, Owner, OwnerKind, PROJECT_SKIP_DIRS, SYSTEM_ROOT_FILES, is_project_marker};
+
+/// An item of one scan. Only meaningful together with the scan it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NodeId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NodeKind {
+    Dir,
+    File,
+    /// A junction, symlink or mount point. Recorded, never walked.
+    Link,
+}
+
+/// Everything known about one item, for display.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeInfo {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub name: String,
+    pub kind: NodeKind,
+    /// Space on disk. File: the bytes counted here. Folder: the sum of everything inside.
+    pub disk_size: u64,
+    pub logical_size: u64,
+    /// Folder: files inside it at any depth. File or link: 1.
+    pub item_count: u64,
+    pub created_ms: i64,
+    pub modified_ms: i64,
+    pub accessed_ms: i64,
+    /// Folder: the category holding the most bytes inside it.
+    pub category: Category,
+    pub owner: Option<Owner>,
+    /// The file has other hard links in this scan, so its bytes are counted at only one of them.
+    pub shared: bool,
+    pub link_target: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Totals {
+    pub files: u64,
+    pub dirs: u64,
+    pub disk_bytes: u64,
+    pub category_bytes: [u64; Category::COUNT],
+    /// The scan root's direct children: name and bytes.
+    pub top_level: Vec<(String, u64)>,
+}
+
+const NONE: u32 = u32::MAX;
+const KIND_DIR: u8 = 0;
+const KIND_FILE: u8 = 1;
+const KIND_LINK: u8 = 2;
+const KIND_MASK: u8 = 0b0011;
+const SHARED: u8 = 0b0100;
+/// The name is not valid Unicode; the exact one is in `Arena::exact_names`.
+const EXACT_NAME: u8 = 0b1000;
+
+/// One item. Kept at 48 bytes: a scan holds millions.
+#[derive(Clone)]
+pub(crate) struct Node {
+    pub(crate) disk_size: u64,
+    pub(crate) logical_size: u64,
+    pub(crate) parent: u32,
+    name_off: u32,
+    /// 0 for none, otherwise 1 + an index into `Arena::owners`.
+    owner: u32,
+    /// Folder: its index in `Arena::dirs`.
+    dir: u32,
+    /// Unix seconds.
+    pub(crate) created: u32,
+    pub(crate) modified: u32,
+    pub(crate) accessed: u32,
+    name_len: u16,
+    flags: u8,
+    category: u8,
+}
+
+impl Node {
+    pub(crate) fn kind(&self) -> NodeKind {
+        match self.flags & KIND_MASK {
+            KIND_DIR => NodeKind::Dir,
+            KIND_FILE => NodeKind::File,
+            _ => NodeKind::Link,
+        }
+    }
+
+    pub(crate) fn category(&self) -> Category {
+        Category::ALL[self.category as usize]
+    }
+}
+
+/// What a folder passes down to the things inside it.
+#[derive(Clone, Copy)]
+struct Ctx {
+    /// `None`: files here are categorized by their type.
+    category: Option<Category>,
+    owner: u32,
+    /// Which of the scan root's children this folder sits under.
+    top: u32,
+    /// A folder here that holds a project marker becomes a project.
+    detect_projects: bool,
+    /// Each folder directly inside is its own program, by name.
+    child_owner: bool,
+    /// This folder is itself a known location, so it is never a project.
+    zone_root: bool,
+}
+
+struct Dir {
+    children: Vec<NodeId>,
+    /// Filled in by `finish`.
+    category_bytes: [u64; Category::COUNT],
+    item_count: u64,
+    ctx: Ctx,
+}
+
+struct Arena {
+    root_path: PathBuf,
+    nodes: Vec<Node>,
+    dirs: Vec<Dir>,
+    /// Every name, back to back.
+    names: String,
+    exact_names: HashMap<u32, OsString>,
+    link_targets: HashMap<u32, String>,
+    owners: Vec<Owner>,
+    unreadable: Vec<u32>,
+}
+
+impl Arena {
+    fn name(&self, id: u32) -> &str {
+        let node = &self.nodes[id as usize];
+        let start = node.name_off as usize;
+        &self.names[start..start + node.name_len as usize]
+    }
+
+    /// The exact path, also for names that are not valid Unicode.
+    fn path(&self, id: u32) -> PathBuf {
+        let mut chain = Vec::new();
+        let mut at = id;
+        while self.nodes[at as usize].parent != NONE {
+            chain.push(at);
+            at = self.nodes[at as usize].parent;
+        }
+        let mut path = self.root_path.clone();
+        for &id in chain.iter().rev() {
+            match self.exact_names.get(&id) {
+                Some(exact) if self.nodes[id as usize].flags & EXACT_NAME != 0 => path.push(exact),
+                _ => path.push(self.name(id)),
+            }
+        }
+        path
+    }
+
+    fn children(&self, id: u32) -> &[NodeId] {
+        match self.nodes.get(id as usize) {
+            Some(node) if node.dir != NONE => &self.dirs[node.dir as usize].children,
+            _ => &[],
+        }
+    }
+
+    /// The folder at `path`, if this scan holds it. Letter case is ignored.
+    fn resolve(&self, path: &Path) -> Option<u32> {
+        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+        let (root, target) = (lower(&self.root_path), lower(path));
+        let rest = target.strip_prefix(root.trim_end_matches('\\'))?;
+        if !rest.is_empty() && !rest.starts_with('\\') {
+            return None; // the root only matched the start of a longer name
+        }
+        let mut at = 0u32;
+        for part in rest.split('\\').filter(|part| !part.is_empty()) {
+            at = self.children(at).iter().find(|c| self.name(c.0).to_lowercase() == part)?.0;
+        }
+        Some(at)
+    }
+
+    fn is_under(&self, id: u32, folders: &[u32]) -> bool {
+        let mut at = self.nodes[id as usize].parent;
+        while at != NONE {
+            if folders.contains(&at) {
+                return true;
+            }
+            at = self.nodes[at as usize].parent;
+        }
+        false
+    }
+}
+
+pub struct IndexBuilder {
+    arena: Arena,
+    classifier: Classifier,
+    owner_ids: HashMap<Owner, u32>,
+    /// The first name seen for each file id.
+    // ponytail: one map entry per file, about 200 MB at five million files; keep only ids seen twice if memory matters
+    first_name: HashMap<u64, u32>,
+    /// Every further name of a file already seen: a hard link.
+    later_names: Vec<(u64, u32)>,
+    files: u64,
+    dirs: u64,
+    disk_bytes: u64,
+    category_bytes: [u64; Category::COUNT],
+    /// Running bytes under each of the root's children.
+    top_bytes: Vec<u64>,
+}
+
+impl IndexBuilder {
+    pub fn new(root: PathBuf, classifier: Classifier) -> Self {
+        let mut builder = IndexBuilder {
+            arena: Arena {
+                root_path: root.clone(),
+                nodes: Vec::new(),
+                dirs: Vec::new(),
+                names: String::new(),
+                exact_names: HashMap::new(),
+                link_targets: HashMap::new(),
+                owners: Vec::new(),
+                unreadable: Vec::new(),
+            },
+            classifier,
+            owner_ids: HashMap::new(),
+            first_name: HashMap::new(),
+            later_names: Vec::new(),
+            files: 0,
+            dirs: 0,
+            disk_bytes: 0,
+            category_bytes: [0; Category::COUNT],
+            top_bytes: Vec::new(),
+        };
+        // What the folders above the root say about it, from the drive down. A scan of one
+        // folder cannot see the listings above it, so a project that starts higher up is not seen.
+        let mut ctx =
+            Ctx { category: None, owner: 0, top: NONE, detect_projects: true, child_owner: false, zone_root: false };
+        let above: Vec<&Path> = root.ancestors().collect();
+        for path in above.into_iter().rev() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ctx = builder.enter(ctx, path, &name);
+        }
+        let blank = RawEntry {
+            name: OsString::new(),
+            attributes: 0,
+            reparse_tag: 0,
+            logical_size: 0,
+            disk_size: 0,
+            created_ms: 0,
+            modified_ms: 0,
+            accessed_ms: 0,
+            file_id: 0,
+            link_target: None,
+        };
+        builder.push_node(NONE, root.as_os_str(), KIND_DIR, ctx.category.unwrap_or(Category::Other), ctx.owner, &blank);
+        builder.push_dir(0, ctx);
+        builder
+    }
+
+    pub fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+
+    /// Adds one directory's entries. Returns the child directories to walk next.
+    /// Links are recorded and not returned.
+    pub fn add_listing(&mut self, dir: NodeId, entries: Vec<RawEntry>) -> Vec<(NodeId, PathBuf)> {
+        let dir_path = self.arena.path(dir.0);
+        let dir_index = self.arena.nodes[dir.0 as usize].dir as usize;
+        let at_drive_root = dir_path.parent().is_none();
+        let is_root = dir.0 == 0;
+
+        let mut ctx = self.arena.dirs[dir_index].ctx;
+        if ctx.detect_projects
+            && !ctx.zone_root
+            && !at_drive_root
+            && entries.iter().any(|e| e.name.to_str().is_some_and(is_project_marker))
+        {
+            // ponytail: projects with the same folder name share one owner; give Owner a path
+            // when per-project identity is needed
+            let name = dir_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ctx.owner = self.intern(Owner { name, kind: OwnerKind::Project, confirmed: true });
+            ctx.category = Some(Category::Development);
+            self.arena.dirs[dir_index].ctx = ctx;
+            let node = &mut self.arena.nodes[dir.0 as usize];
+            node.owner = ctx.owner;
+            node.category = Category::Development as u8;
+        }
+
+        let mut walk = Vec::new();
+        let mut children = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let top = if is_root {
+                self.top_bytes.push(0);
+                (self.top_bytes.len() - 1) as u32
+            } else {
+                ctx.top
+            };
+            let id = if entry.is_link() {
+                let id = self.push_node(
+                    dir.0,
+                    &entry.name,
+                    KIND_LINK,
+                    ctx.category.unwrap_or(Category::Other),
+                    ctx.owner,
+                    &entry,
+                );
+                if let Some(target) = &entry.link_target {
+                    self.arena.link_targets.insert(id, target.to_string_lossy().into_owned());
+                }
+                id
+            } else if entry.is_dir() {
+                let path = dir_path.join(&entry.name);
+                let mut child = self.enter(ctx, &path, &entry.name.to_string_lossy());
+                child.top = top;
+                let id = self.push_node(
+                    dir.0,
+                    &entry.name,
+                    KIND_DIR,
+                    child.category.unwrap_or(Category::Other),
+                    child.owner,
+                    &entry,
+                );
+                self.push_dir(id, child);
+                self.dirs += 1;
+                walk.push((NodeId(id), path));
+                id
+            } else {
+                let name = entry.name.to_string_lossy();
+                let category = if at_drive_root && SYSTEM_ROOT_FILES.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                    Category::System
+                } else {
+                    ctx.category.unwrap_or_else(|| file_type_category(&name))
+                };
+                let id = self.push_node(dir.0, &entry.name, KIND_FILE, category, ctx.owner, &entry);
+                // A file id of zero means the file system gave none.
+                let counted = if entry.file_id == 0 {
+                    entry.disk_size
+                } else {
+                    match self.first_name.entry(entry.file_id) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(id);
+                            entry.disk_size
+                        }
+                        Entry::Occupied(_) => {
+                            self.later_names.push((entry.file_id, id));
+                            0
+                        }
+                    }
+                };
+                self.files += 1;
+                self.disk_bytes += counted;
+                self.category_bytes[category.index()] += counted;
+                self.top_bytes[top as usize] += counted;
+                id
+            };
+            children.push(NodeId(id));
+        }
+        self.arena.dirs[dir_index].children = children;
+        walk
+    }
+
+    /// Records a folder Windows would not let us list. Its contents count as unaccounted.
+    pub fn mark_unreadable(&mut self, dir: NodeId) {
+        self.arena.unreadable.push(dir.0);
+    }
+
+    /// Totals so far. A file with several hard links is counted at the first name seen.
+    pub fn totals(&self) -> Totals {
+        Totals {
+            files: self.files,
+            dirs: self.dirs,
+            disk_bytes: self.disk_bytes,
+            category_bytes: self.category_bytes,
+            top_level: self
+                .arena
+                .children(0)
+                .iter()
+                .zip(&self.top_bytes)
+                .map(|(child, bytes)| (self.arena.name(child.0).to_owned(), *bytes))
+                .collect(),
+        }
+    }
+
+    /// Settles hard links and sums every folder.
+    ///
+    /// A file with several names has its bytes at exactly one of them, chosen the same way
+    /// on every scan: a name under one of `shared_stores` first, otherwise the first path in
+    /// alphabetical order. The bytes are the largest size any of the names reported, because
+    /// Windows only refreshes the listing of the name a file was last written through.
+    pub fn finish(mut self, shared_stores: &[PathBuf]) -> Index {
+        let mut groups: HashMap<u64, Vec<u32>> = HashMap::new();
+        for &(file_id, node) in &self.later_names {
+            groups.entry(file_id).or_insert_with(|| vec![self.first_name[&file_id]]).push(node);
+        }
+        let stores: Vec<u32> = shared_stores.iter().filter_map(|s| self.arena.resolve(s)).collect();
+        for names in groups.values() {
+            let bytes = names.iter().map(|&n| self.arena.nodes[n as usize].disk_size).max().unwrap_or(0);
+            let in_store: Vec<u32> =
+                names.iter().copied().filter(|&n| !stores.is_empty() && self.arena.is_under(n, &stores)).collect();
+            let candidates = if in_store.is_empty() { names } else { &in_store };
+            let winner = if candidates.len() == 1 {
+                candidates[0]
+            } else {
+                *candidates
+                    .iter()
+                    .min_by_key(|&&n| {
+                        let path = self.arena.path(n).to_string_lossy().into_owned();
+                        (path.to_lowercase(), path)
+                    })
+                    .expect("a hard-link group has at least two names")
+            };
+            for &n in names {
+                let node = &mut self.arena.nodes[n as usize];
+                node.flags |= SHARED;
+                node.disk_size = if n == winner { bytes } else { 0 };
+            }
+        }
+
+        // Children always have higher ids than their parent, so one pass from the end sees
+        // every folder after everything inside it.
+        for id in (0..self.arena.nodes.len()).rev() {
+            let node = &self.arena.nodes[id];
+            let (kind, parent, logical, category) = (node.kind(), node.parent, node.logical_size, node.category);
+            match kind {
+                NodeKind::Link => {}
+                NodeKind::File => {
+                    let bytes = node.disk_size;
+                    let parent_dir = &mut self.arena.dirs[self.arena.nodes[parent as usize].dir as usize];
+                    parent_dir.category_bytes[category as usize] += bytes;
+                    parent_dir.item_count += 1;
+                    self.arena.nodes[parent as usize].logical_size += logical;
+                }
+                NodeKind::Dir => {
+                    let dir = &self.arena.dirs[node.dir as usize];
+                    let (by_category, items) = (dir.category_bytes, dir.item_count);
+                    let total: u64 = by_category.iter().sum();
+                    let node = &mut self.arena.nodes[id];
+                    node.disk_size = total;
+                    if total > 0 {
+                        // The first category with the most bytes.
+                        let most = by_category.iter().max().copied().unwrap_or(0);
+                        node.category = by_category.iter().position(|b| *b == most).unwrap_or(0) as u8;
+                    }
+                    if parent != NONE {
+                        let parent_dir = &mut self.arena.dirs[self.arena.nodes[parent as usize].dir as usize];
+                        for (sum, bytes) in parent_dir.category_bytes.iter_mut().zip(by_category) {
+                            *sum += bytes;
+                        }
+                        parent_dir.item_count += items;
+                        self.arena.nodes[parent as usize].logical_size += logical;
+                    }
+                }
+            }
+        }
+
+        let totals = Totals {
+            files: self.files,
+            dirs: self.dirs,
+            disk_bytes: self.arena.nodes[0].disk_size,
+            category_bytes: self.arena.dirs[0].category_bytes,
+            top_level: self
+                .arena
+                .children(0)
+                .iter()
+                .map(|c| (self.arena.name(c.0).to_owned(), self.arena.nodes[c.0 as usize].disk_size))
+                .collect(),
+        };
+        Index { arena: self.arena, totals }
+    }
+
+    /// What `path` (a folder named `name`, inside a folder with `parent`) passes down.
+    fn enter(&mut self, parent: Ctx, path: &Path, name: &str) -> Ctx {
+        let zone = self.classifier.zone_at(path).map(|z| (z.category, z.owner.clone(), z.child_owner));
+        match zone {
+            Some((category, owner, child_owner)) => Ctx {
+                category,
+                owner: owner.map_or(0, |o| self.intern(o)),
+                top: parent.top,
+                detect_projects: category.is_none(),
+                child_owner,
+                zone_root: true,
+            },
+            None => Ctx {
+                category: parent.category,
+                owner: if parent.child_owner {
+                    self.intern(Owner { name: name.to_owned(), kind: OwnerKind::Program, confirmed: false })
+                } else {
+                    parent.owner
+                },
+                top: parent.top,
+                detect_projects: parent.detect_projects && !PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name)),
+                child_owner: false,
+                zone_root: false,
+            },
+        }
+    }
+
+    fn intern(&mut self, owner: Owner) -> u32 {
+        if let Some(&id) = self.owner_ids.get(&owner) {
+            return id;
+        }
+        self.arena.owners.push(owner.clone());
+        let id = self.arena.owners.len() as u32;
+        self.owner_ids.insert(owner, id);
+        id
+    }
+
+    fn push_node(&mut self, parent: u32, name: &OsStr, kind: u8, category: Category, owner: u32, entry: &RawEntry) -> u32 {
+        // ponytail: u32 ids and name offsets cap one scan at four billion items and 4 GB of
+        // names; widen both if a drive ever gets there
+        let id = u32::try_from(self.arena.nodes.len()).expect("more than four billion items in one scan");
+        let name_off = u32::try_from(self.arena.names.len()).expect("more than 4 GB of names in one scan");
+        let mut flags = kind;
+        match name.to_str() {
+            Some(name) => self.arena.names.push_str(name),
+            None => {
+                self.arena.names.push_str(&name.to_string_lossy());
+                self.arena.exact_names.insert(id, name.to_owned());
+                flags |= EXACT_NAME;
+            }
+        }
+        let seconds = |ms: i64| (ms / 1000).clamp(0, u32::MAX as i64) as u32;
+        let is_file = kind == KIND_FILE;
+        self.arena.nodes.push(Node {
+            disk_size: if is_file { entry.disk_size } else { 0 },
+            logical_size: if is_file { entry.logical_size } else { 0 },
+            parent,
+            name_off,
+            owner,
+            dir: NONE,
+            created: seconds(entry.created_ms),
+            modified: seconds(entry.modified_ms),
+            accessed: seconds(entry.accessed_ms),
+            name_len: (self.arena.names.len() - name_off as usize) as u16,
+            flags,
+            category: category as u8,
+        });
+        id
+    }
+
+    fn push_dir(&mut self, node: u32, ctx: Ctx) {
+        self.arena.nodes[node as usize].dir = self.arena.dirs.len() as u32;
+        self.arena.dirs.push(Dir { children: Vec::new(), category_bytes: [0; Category::COUNT], item_count: 0, ctx });
+    }
+}
+
+/// A finished scan. Read-only.
+pub struct Index {
+    arena: Arena,
+    totals: Totals,
+}
+
+impl Index {
+    pub fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+
+    /// The number of items, folders and links included.
+    pub fn len(&self) -> usize {
+        self.arena.nodes.len()
+    }
+
+    pub fn info(&self, id: NodeId) -> Option<NodeInfo> {
+        let node = self.arena.nodes.get(id.0 as usize)?;
+        Some(NodeInfo {
+            id,
+            parent: (node.parent != NONE).then_some(NodeId(node.parent)),
+            name: self.arena.name(id.0).to_owned(),
+            kind: node.kind(),
+            disk_size: node.disk_size,
+            logical_size: node.logical_size,
+            item_count: if node.dir != NONE { self.arena.dirs[node.dir as usize].item_count } else { 1 },
+            created_ms: node.created as i64 * 1000,
+            modified_ms: node.modified as i64 * 1000,
+            accessed_ms: node.accessed as i64 * 1000,
+            category: node.category(),
+            owner: self.owner(node).cloned(),
+            shared: node.flags & SHARED != 0,
+            link_target: self.arena.link_targets.get(&id.0).cloned(),
+        })
+    }
+
+    /// The real path, exact even when the name is not valid Unicode.
+    pub fn path(&self, id: NodeId) -> Option<PathBuf> {
+        ((id.0 as usize) < self.arena.nodes.len()).then(|| self.arena.path(id.0))
+    }
+
+    /// A folder's direct children. Empty for a file, a link or an unknown id.
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        self.arena.children(id.0)
+    }
+
+    /// Bytes per category inside a folder. For a file, its own bytes in its own category.
+    pub fn category_bytes(&self, id: NodeId) -> [u64; Category::COUNT] {
+        let mut bytes = [0; Category::COUNT];
+        if let Some(node) = self.arena.nodes.get(id.0 as usize) {
+            if node.dir != NONE {
+                bytes = self.arena.dirs[node.dir as usize].category_bytes;
+            } else {
+                bytes[node.category as usize] = node.disk_size;
+            }
+        }
+        bytes
+    }
+
+    pub fn totals(&self) -> Totals {
+        self.totals.clone()
+    }
+
+    /// Folders Windows would not let us list.
+    pub fn unreadable(&self) -> Vec<PathBuf> {
+        self.arena.unreadable.iter().map(|&id| self.arena.path(id)).collect()
+    }
+
+    /// Every file, in scan order.
+    pub fn files(&self) -> impl Iterator<Item = NodeId> + '_ {
+        (0..self.arena.nodes.len() as u32).filter(|&id| self.arena.nodes[id as usize].kind() == NodeKind::File).map(NodeId)
+    }
+
+    fn owner(&self, node: &Node) -> Option<&Owner> {
+        node.owner.checked_sub(1).map(|i| &self.arena.owners[i as usize])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{Tree, dir, file, find, link};
+    use crate::zone::Zone;
+    use std::ffi::OsString;
+
+    fn zone(path: &str, category: Option<Category>, owner: Option<(&str, OwnerKind)>, child_owner: bool) -> Zone {
+        let owner = owner.map(|(name, kind)| Owner { name: name.into(), kind, confirmed: true });
+        Zone { path: path.into(), category, owner, child_owner }
+    }
+
+    fn info(index: &Index, path: &str) -> NodeInfo {
+        index.info(find(index, path)).unwrap()
+    }
+
+    fn owner_name(index: &Index, path: &str) -> Option<String> {
+        info(index, path).owner.map(|o| o.name)
+    }
+
+    #[test]
+    fn children_sum_to_parent_and_categories_sum_to_total() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("media", 1), file("a.zip", 2, 10)]);
+        t.list(r"C:\media", vec![file("x.mp4", 3, 100), file("y.png", 4, 30), dir("deep", 5)]);
+        t.list(r"C:\media\deep", vec![file("z.mp3", 6, 7)]);
+        let i = t.finish(&[]);
+        let totals = i.totals();
+        assert_eq!(totals.disk_bytes, 147);
+        assert_eq!(totals.category_bytes.iter().sum::<u64>(), 147);
+        assert_eq!(i.info(i.root()).unwrap().disk_size, 147);
+        assert_eq!((totals.files, totals.dirs), (4, 2));
+        let media = info(&i, r"C:\media");
+        assert_eq!((media.disk_size, media.item_count), (137, 3));
+        let children: u64 = i.children(i.root()).iter().map(|c| i.info(*c).unwrap().disk_size).sum();
+        assert_eq!(children, 147);
+        assert_eq!(totals.top_level, vec![("media".to_string(), 137), ("a.zip".to_string(), 10)]);
+        assert_eq!(i.category_bytes(find(&i, r"C:\media"))[Category::Videos.index()], 100);
+        assert_eq!(totals.category_bytes[Category::Archives.index()], 10);
+        assert_eq!(i.files().count(), 4);
+    }
+
+    #[test]
+    fn hard_links_counted_once_and_attributed_to_store() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("p", 1), dir("s", 2)]);
+        t.list(r"C:\p", vec![dir("node_modules", 3)]);
+        t.list(r"C:\p\node_modules", vec![file("f", 7, 100)]);
+        t.list(r"C:\s", vec![dir("store", 4)]);
+        t.list(r"C:\s\store", vec![file("f", 7, 100)]);
+        assert_eq!(t.builder.totals().disk_bytes, 100, "running totals count a file once");
+        let i = t.finish(&[r"C:\s\store"]);
+        let (in_store, in_project) = (info(&i, r"C:\s\store\f"), info(&i, r"C:\p\node_modules\f"));
+        assert_eq!((in_store.disk_size, in_project.disk_size), (100, 0));
+        assert!(in_store.shared && in_project.shared);
+        assert_eq!(i.totals().disk_bytes, 100);
+        assert_eq!((info(&i, r"C:\p").disk_size, info(&i, r"C:\s").disk_size), (0, 100));
+        assert_eq!(i.totals().files, 2);
+    }
+
+    #[test]
+    fn without_a_store_first_path_wins() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("b", 1), dir("a", 2)]);
+        t.list(r"C:\b", vec![file("x", 7, 100)]);
+        t.list(r"C:\a", vec![file("x", 7, 100)]);
+        let i = t.finish(&[]);
+        assert_eq!((info(&i, r"C:\a\x").disk_size, info(&i, r"C:\b\x").disk_size), (100, 0));
+        assert!(info(&i, r"C:\a\x").shared && info(&i, r"C:\b\x").shared);
+        assert_eq!(i.totals().disk_bytes, 100);
+    }
+
+    #[test]
+    fn shared_bytes_use_the_largest_reported_size() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![file("a", 7, 0), file("b", 7, 100), file("solo", 8, 5)]);
+        let i = t.finish(&[]);
+        assert_eq!((info(&i, r"C:\a").disk_size, info(&i, r"C:\b").disk_size), (100, 0));
+        assert!(!info(&i, r"C:\solo").shared);
+        assert_eq!(i.totals().disk_bytes, 105);
+    }
+
+    fn app_data_zones() -> Vec<Zone> {
+        vec![
+            zone(r"C:\L", Some(Category::Apps), None, true),
+            zone(r"C:\L\pnpm", Some(Category::Development), Some(("pnpm", OwnerKind::Program)), false),
+        ]
+    }
+
+    #[test]
+    fn zone_is_inherited_and_deepest_wins() {
+        let mut t = Tree::new(r"C:\", app_data_zones());
+        t.list(r"C:\", vec![dir("L", 1)]);
+        t.list(r"C:\L", vec![dir("pnpm", 2), dir("Foo", 3), file("loose.mp4", 4, 1)]);
+        t.list(r"C:\L\pnpm", vec![dir("store", 5)]);
+        t.list(r"C:\L\pnpm\store", vec![file("x.mp4", 6, 50)]);
+        t.list(r"C:\L\Foo", vec![file("x.mp4", 7, 20), dir("sub", 8)]);
+        t.list(r"C:\L\Foo\sub", vec![file("y.png", 9, 5)]);
+        let i = t.finish(&[]);
+        let in_store = info(&i, r"C:\L\pnpm\store\x.mp4");
+        assert_eq!(in_store.category, Category::Development);
+        assert_eq!(in_store.owner, Some(Owner { name: "pnpm".into(), kind: OwnerKind::Program, confirmed: true }));
+        let in_foo = info(&i, r"C:\L\Foo\x.mp4");
+        assert_eq!(in_foo.category, Category::Apps);
+        assert_eq!(in_foo.owner, Some(Owner { name: "Foo".into(), kind: OwnerKind::Program, confirmed: false }));
+        assert_eq!(info(&i, r"C:\L\Foo\sub\y.png").category, Category::Apps);
+        assert_eq!(owner_name(&i, r"C:\L\Foo\sub\y.png").as_deref(), Some("Foo"));
+        assert_eq!(owner_name(&i, r"C:\L\Foo").as_deref(), Some("Foo"));
+        assert_eq!(info(&i, r"C:\L\loose.mp4").category, Category::Apps);
+        assert_eq!(owner_name(&i, r"C:\L\loose.mp4"), None);
+    }
+
+    #[test]
+    fn project_root_is_found_and_not_inside_node_modules() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("code", 1)]);
+        t.list(r"C:\code", vec![dir("app", 2), file("loose.rs", 3, 1)]);
+        t.list(r"C:\code\app", vec![file("package.json", 4, 1), dir("src", 5), dir("node_modules", 6)]);
+        t.list(r"C:\code\app\src", vec![file("a.rs", 7, 10)]);
+        t.list(r"C:\code\app\node_modules", vec![dir("left-pad", 8)]);
+        t.list(r"C:\code\app\node_modules\left-pad", vec![file("package.json", 9, 1), file("index.js", 10, 3)]);
+        let i = t.finish(&[]);
+        let a = info(&i, r"C:\code\app\src\a.rs");
+        assert_eq!(a.category, Category::Development);
+        assert_eq!(a.owner, Some(Owner { name: "app".into(), kind: OwnerKind::Project, confirmed: true }));
+        assert_eq!(owner_name(&i, r"C:\code\app\node_modules\left-pad\index.js").as_deref(), Some("app"));
+        assert_eq!(owner_name(&i, r"C:\code\app").as_deref(), Some("app"));
+        assert_eq!(info(&i, r"C:\code\app").category, Category::Development);
+        assert_eq!(owner_name(&i, r"C:\code\loose.rs"), None);
+        assert_eq!(info(&i, r"C:\code\loose.rs").category, Category::Other);
+    }
+
+    #[test]
+    fn nearest_project_root_wins() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("mono", 1)]);
+        t.list(r"C:\mono", vec![file("package.json", 2, 1), dir("packages", 3)]);
+        t.list(r"C:\mono\packages", vec![dir("web", 4)]);
+        t.list(r"C:\mono\packages\web", vec![file("package.json", 5, 1), file("index.ts", 6, 4)]);
+        let i = t.finish(&[]);
+        assert_eq!(owner_name(&i, r"C:\mono\packages\web\index.ts").as_deref(), Some("web"));
+        assert_eq!(owner_name(&i, r"C:\mono\package.json").as_deref(), Some("mono"));
+    }
+
+    #[test]
+    fn no_projects_inside_a_program_location() {
+        let mut t = Tree::new(r"C:\", vec![zone(r"C:\Program Files", Some(Category::Apps), None, true)]);
+        t.list(r"C:\", vec![dir("Program Files", 1)]);
+        t.list(r"C:\Program Files", vec![dir("Foo", 2)]);
+        t.list(r"C:\Program Files\Foo", vec![file("package.json", 3, 1)]);
+        let i = t.finish(&[]);
+        let f = info(&i, r"C:\Program Files\Foo\package.json");
+        assert_eq!(f.category, Category::Apps);
+        assert_eq!(f.owner, Some(Owner { name: "Foo".into(), kind: OwnerKind::Program, confirmed: false }));
+    }
+
+    #[test]
+    fn drive_root_and_known_folders_are_never_project_roots() {
+        let mut t = Tree::new(r"C:\", vec![zone(r"C:\Users\b", None, None, false)]);
+        t.list(r"C:\", vec![file("package.json", 1, 1), dir("stuff", 2), dir("Users", 3)]);
+        t.list(r"C:\stuff", vec![file("a.txt", 4, 2)]);
+        t.list(r"C:\Users", vec![dir("b", 5)]);
+        t.list(r"C:\Users\b", vec![dir(".git", 6), file("notes.txt", 7, 3), dir("code", 8)]);
+        t.list(r"C:\Users\b\code", vec![dir("app", 9)]);
+        t.list(r"C:\Users\b\code\app", vec![file("Cargo.toml", 10, 1), file("main.rs", 11, 2)]);
+        let i = t.finish(&[]);
+        assert_eq!(owner_name(&i, r"C:\stuff\a.txt"), None);
+        assert_eq!(info(&i, r"C:\stuff\a.txt").category, Category::Documents);
+        assert_eq!(owner_name(&i, r"C:\Users\b\notes.txt"), None);
+        assert_eq!(owner_name(&i, r"C:\Users\b\code\app\main.rs").as_deref(), Some("app"));
+        assert_eq!(info(&i, r"C:\Users\b\code\app\main.rs").category, Category::Development);
+    }
+
+    #[test]
+    fn links_are_recorded_not_walked() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        let root = t.builder.root();
+        let walk = t.builder.add_listing(root, vec![link("j", r"D:\elsewhere"), dir("real", 1)]);
+        assert_eq!(walk.len(), 1);
+        assert!(walk[0].1.ends_with("real"));
+        let i = t.finish(&[]);
+        let j = info(&i, r"C:\j");
+        assert_eq!(j.kind, NodeKind::Link);
+        assert_eq!((j.disk_size, j.item_count), (0, 1));
+        assert_eq!(j.link_target.as_deref(), Some(r"D:\elsewhere"));
+        assert_eq!(info(&i, r"C:\real").kind, NodeKind::Dir);
+    }
+
+    #[test]
+    fn system_root_files_are_system() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![file("pagefile.sys", 1, 100), dir("code", 2)]);
+        t.list(r"C:\code", vec![file("pagefile.sys", 3, 5)]);
+        let i = t.finish(&[]);
+        assert_eq!(info(&i, r"C:\pagefile.sys").category, Category::System);
+        assert_eq!(info(&i, r"C:\code\pagefile.sys").category, Category::Other);
+    }
+
+    #[test]
+    fn dir_category_is_the_largest_share() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("m", 1), dir("empty", 2)]);
+        t.list(r"C:\m", vec![file("a.mp4", 3, 10), file("b.png", 4, 90)]);
+        let i = t.finish(&[]);
+        assert_eq!(info(&i, r"C:\m").category, Category::Images);
+        assert_eq!(info(&i, r"C:\empty").category, Category::Other);
+    }
+
+    #[test]
+    fn unreadable_directories_are_listed() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("d", 1)]);
+        let d = t.dir_id(r"C:\d");
+        t.builder.mark_unreadable(d);
+        let i = t.finish(&[]);
+        assert_eq!(i.unreadable(), vec![std::path::PathBuf::from(r"C:\d")]);
+    }
+
+    #[test]
+    fn non_unicode_name_round_trips_in_path() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut bad = file("placeholder", 9, 5);
+        bad.name = OsString::from_wide(&[0xD800, 0x61]); // unpaired surrogate, then 'a'
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("x", 1)]);
+        t.list(r"C:\x", vec![bad]);
+        let i = t.finish(&[]);
+        let id = i.children(find(&i, r"C:\x"))[0];
+        let info = i.info(id).unwrap();
+        assert!(!info.name.is_empty()); // lossy, for display
+        assert_eq!(info.disk_size, 5);
+        let path = i.path(id).unwrap();
+        assert_eq!(path.file_name().unwrap().encode_wide().collect::<Vec<_>>(), vec![0xD800, 0x61]);
+        assert_eq!(path.parent().unwrap(), std::path::Path::new(r"C:\x"));
+    }
+
+    #[test]
+    fn a_folder_scan_inherits_what_is_known_above_it() {
+        let mut t = Tree::new(r"C:\L\Foo\sub", app_data_zones());
+        t.list(r"C:\L\Foo\sub", vec![file("y.png", 1, 5)]);
+        let i = t.finish(&[]);
+        let y = info(&i, r"C:\L\Foo\sub\y.png");
+        assert_eq!(y.category, Category::Apps);
+        assert_eq!(y.owner.unwrap().name, "Foo");
+
+        // Below node_modules nothing is a project, even when the scan starts there.
+        let mut t = Tree::new(r"C:\code\app\node_modules\x", vec![]);
+        t.list(r"C:\code\app\node_modules\x", vec![file("package.json", 1, 1)]);
+        let i = t.finish(&[]);
+        assert_eq!(owner_name(&i, r"C:\code\app\node_modules\x\package.json"), None);
+    }
+
+    #[test]
+    fn running_totals_show_top_level_sizes() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("media", 1), file("a.zip", 2, 10)]);
+        t.list(r"C:\media", vec![file("x.mp4", 3, 100)]);
+        let totals = t.builder.totals();
+        assert_eq!((totals.files, totals.dirs, totals.disk_bytes), (2, 1, 110));
+        assert_eq!(totals.top_level, vec![("media".to_string(), 100), ("a.zip".to_string(), 10)]);
+        assert_eq!(totals.category_bytes[Category::Videos.index()], 100);
+    }
+
+    #[test]
+    fn unknown_ids_give_nothing() {
+        let i = Tree::new(r"C:\", vec![]).finish(&[]);
+        assert!(i.info(NodeId(99)).is_none() && i.path(NodeId(99)).is_none());
+        assert!(i.children(NodeId(99)).is_empty());
+        assert_eq!(i.len(), 1);
+    }
+
+    #[test]
+    fn a_node_stays_small() {
+        // Millions of these are held in memory at once.
+        assert!(std::mem::size_of::<Node>() <= 48);
+    }
+}

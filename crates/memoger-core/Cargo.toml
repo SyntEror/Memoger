@@ -12,3 +12,7 @@ windows-registry = "0.101.0"
 
 [dev-dependencies]
 tempfile = "3"
+
+[features]
+# Test builders (fake directory entries, sample indexes) for other crates' tests.
+fixtures = []

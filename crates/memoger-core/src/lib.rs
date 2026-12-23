@@ -4,3 +4,6 @@ pub mod winfs;
 pub mod category;
 pub mod zone;
 pub mod detect;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod fixtures;
+pub mod index;

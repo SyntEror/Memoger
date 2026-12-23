@@ -23,7 +23,7 @@ pub enum OwnerKind {
 }
 
 /// What an item belongs to. `confirmed` is false when the only evidence is a name match.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Owner {
     pub name: String,
