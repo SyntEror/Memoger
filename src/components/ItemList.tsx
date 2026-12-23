@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import * as api from "../api";
 import { formatBytes, formatCount, formatDate } from "../format";
 import { CATEGORY_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type Query, type Row, type Scope, type Sort } from "../types";
@@ -89,40 +89,39 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
   const [levels, setLevels] = useState<Level[]>([{ scope: query.scope, label: rootLabel, index: 0 }]);
   const [active, setActive] = useState(0);
 
-  // Pages of rows by page number, for the query on screen only.
-  const pages = useRef(new Map<number, Row[]>());
-  const asked = useRef(new Set<number>());
-  const generation = useRef(0);
-  const [total, setTotal] = useState(0);
+  // The rows of the query on screen, by page number. A new query starts a new book before
+  // anything asks for rows, so the list never mixes two queries and an answer that comes
+  // late lands in a book nobody reads.
+  const book = useMemo(
+    () => ({ pages: new Map<number, Row[]>(), asked: new Set<number>(), total: 0, answered: false }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [scan, query],
+  );
+  const onScreen = useRef(book);
+  onScreen.current = book;
   const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const total = book.total;
 
   const load = useCallback(
     (page: number) => {
-      if (asked.current.has(page)) return;
-      asked.current.add(page);
-      const mine = generation.current;
+      if (book.asked.has(page)) return;
+      book.asked.add(page);
       api.queryRows(scan, { ...query, offset: page * PAGE, limit: PAGE }).then(
         (result) => {
-          if (mine !== generation.current) return;
-          pages.current.set(page, result.rows);
-          setTotal(result.total);
+          book.pages.set(page, result.rows);
+          book.total = result.total;
+          book.answered = true;
           redraw();
         },
         (error) => {
-          if (mine === generation.current) onError(error);
+          if (onScreen.current === book) onError(error);
         },
       );
     },
-    [scan, query, onError],
+    [scan, query, book, onError],
   );
 
-  // A new query: forget the old rows and ask for the first page.
-  useEffect(() => {
-    generation.current++;
-    pages.current = new Map();
-    asked.current = new Set();
-    load(0);
-  }, [load]);
+  useEffect(() => load(0), [load]);
 
   const needRows = useCallback(
     (from: number, to: number) => {
@@ -131,7 +130,7 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
     [load],
   );
 
-  const rowAt = (index: number) => pages.current.get(Math.floor(index / PAGE))?.[index % PAGE];
+  const rowAt = (index: number) => book.pages.get(Math.floor(index / PAGE))?.[index % PAGE];
   const count = Math.min(total, MOST_ROWS);
   const activeRow = rowAt(active);
   const activeNode = activeRow?.row === "item" ? activeRow.id : null;
@@ -142,7 +141,7 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
 
   /** Bars compare rows with each other: the largest row seen so far fills the bar. */
   let largest = 0;
-  for (const rows of pages.current.values()) for (const row of rows) largest = Math.max(largest, row.diskSize);
+  for (const rows of book.pages.values()) for (const row of rows) largest = Math.max(largest, row.diskSize);
 
   // ---- moving around -------------------------------------------------------------------
 
@@ -213,6 +212,13 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
     },
     [query, setQuery, view],
   );
+
+  /** Takes a filter off. One that opening a group put on comes off by leaving that group. */
+  const removeFilter = (field: "owner" | "fileType" | "ageBand") => {
+    const depth = levels.findIndex((level) => level.clear === field);
+    if (depth > 0) backTo(depth - 1);
+    else changeFilter({ [field]: null });
+  };
 
   const changeSort = (sort: Sort, descending: boolean) => {
     if (view === "biggest") setView("files");
@@ -293,6 +299,7 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
         <span className="cell-name">
           <Icon kind={row.kind} />
           <span className="name">{row.name}</span>
+          {row.unreadable && <span className="quiet tag">could not be read</span>}
         </span>
         <span className={`cell-category cat-${row.category}`}>
           <span className="key" aria-hidden="true" />
@@ -341,7 +348,7 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
           )}
         </nav>
         {chips.map((field) => (
-          <button key={field} type="button" className="chip" onClick={() => changeFilter({ [field]: null })}>
+          <button key={field} type="button" className="chip" onClick={() => removeFilter(field)}>
             {chipText[field](query.filter[field] as string)}
             <span aria-hidden="true">×</span>
             <span className="sr">, remove this filter</span>
@@ -350,7 +357,7 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
         <span className="quiet crumbs-count">
           {total > MOST_ROWS
             ? `First ${formatCount(MOST_ROWS)} of ${formatCount(total)} shown. Filter or sort to reach the rest.`
-            : `${formatCount(total)} ${total === 1 ? "row" : "rows"}`}
+            : book.answered && `${formatCount(total)} ${total === 1 ? "row" : "rows"}`}
         </span>
       </ListControls>
 
@@ -380,8 +387,9 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
         renderRow={renderRow}
         onNeedRows={needRows}
         reveal={active}
+        resetKey={book}
       />
-      {total === 0 && asked.current.size > 0 && pages.current.size > 0 && (
+      {book.answered && total === 0 && (
         <p className="empty">Nothing here matches. Loosen a filter, or choose another category.</p>
       )}
     </section>

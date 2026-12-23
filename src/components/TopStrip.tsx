@@ -10,6 +10,8 @@ interface Props {
   progress: ScanProgress | null;
   scanning: boolean;
   reconciliation: Reconciliation | null;
+  /** Folders that refused access. Listed here for a scan of one folder. */
+  unreadable: string[];
   error: string | null;
   onScan: (root: ScanRoot) => void;
   onCancel: () => void;
@@ -125,6 +127,37 @@ function UsedSpaceCheck({ check }: { check: Reconciliation }) {
   );
 }
 
+/** What to keep in mind about a scan of one folder, and the folders in it that refused access. */
+function FolderScanNote({ unreadable }: { unreadable: string[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="check">
+      <p className="quiet folder-note">
+        Scanned on its own. A file this folder shares with a place outside it is counted in full here, so sizes can be
+        larger than in a scan of the whole drive.
+      </p>
+      {unreadable.length > 0 && (
+        <>
+          <button type="button" className="label link" aria-expanded={open} onClick={() => setOpen(!open)}>
+            {formatCount(unreadable.length)} {unreadable.length === 1 ? "folder" : "folders"} could not be read{" "}
+            <span className="caret" aria-hidden="true" />
+          </button>
+          {open && (
+            <div className="unaccounted">
+              <p>Windows did not let Memoger open these, so what is inside them is not counted.</p>
+              <ul className="paths mono">
+                {unreadable.map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function ScanButtons({ drives, onScan }: Pick<Props, "drives" | "onScan">) {
   return (
     <>
@@ -192,7 +225,7 @@ function Headline({ picture, progress, scanning }: Pick<Props, "progress" | "sca
 }
 
 export function TopStrip(props: Props) {
-  const { drives, picture, progress, scanning, reconciliation, error, onScan, onCancel, onDismissError } = props;
+  const { drives, picture, progress, scanning, reconciliation, unreadable, error, onScan, onCancel, onDismissError } = props;
   return (
     <header className="top">
       <div className="top-row">
@@ -223,6 +256,7 @@ export function TopStrip(props: Props) {
       )}
       {scanning && <p className="current mono">{progress?.current ?? "Starting…"}</p>}
       {!scanning && reconciliation && <UsedSpaceCheck check={reconciliation} />}
+      {!scanning && picture && !picture.wholeDrive && <FolderScanNote unreadable={unreadable} />}
 
       {error && (
         <p className="alert" role="alert">

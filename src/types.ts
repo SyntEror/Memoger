@@ -57,6 +57,8 @@ export interface NodeInfo {
   category: Category;
   owner: Owner | null;
   shared: boolean;
+  /** A folder Windows would not let Memoger list: what is inside is not counted. */
+  unreadable: boolean;
   linkTarget: string | null;
 }
 
@@ -101,6 +103,8 @@ export interface Summary {
   wholeDrive: boolean;
   totals: Totals;
   reconciliation: Reconciliation | null;
+  /** Folders that refused access, for any scan. */
+  unreadable: string[];
   driveTotal: number;
   driveFree: number;
   lastAccessRecorded: boolean;

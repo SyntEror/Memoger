@@ -803,6 +803,17 @@ select:hover {
   text-overflow: ellipsis;
 }
 
+.tag {
+  flex: none;
+  font-size: var(--fs-small);
+}
+
+.folder-note {
+  max-width: 880px;
+  margin-bottom: var(--s1);
+  font-size: var(--fs-small);
+}
+
 .icon {
   flex: none;
   fill: none;

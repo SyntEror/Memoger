@@ -9,13 +9,15 @@ interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "onScroll"> {
   onNeedRows: (from: number, to: number) => void;
   /** A row to keep in view, for moving with the keyboard. */
   reveal?: number;
+  /** Changes when the rows are a different list: it starts again at the top. */
+  resetKey?: unknown;
 }
 
 /** Rows drawn above and below what is visible, so a fast scroll does not show gaps. */
 const EXTRA = 10;
 
 /** A scrolling list that draws only the rows in view. Every row is `rowHeight` tall. */
-export function VirtualList({ count, rowHeight, renderRow, onNeedRows, reveal, ...rest }: Props) {
+export function VirtualList({ count, rowHeight, renderRow, onNeedRows, reveal, resetKey, ...rest }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   // Until it is measured. A test environment has no layout and stays at this.
@@ -42,12 +44,18 @@ export function VirtualList({ count, rowHeight, renderRow, onNeedRows, reveal, .
   }, [from, to, onNeedRows]);
 
   useLayoutEffect(() => {
+    if (box.current) box.current.scrollTop = 0;
+    setScrollTop(0);
+  }, [resetKey]);
+
+  // Also when the list changes or its length becomes known: the row may be far down a new list.
+  useLayoutEffect(() => {
     const el = box.current;
     if (!el || reveal === undefined) return;
     const top = reveal * rowHeight;
     if (top < el.scrollTop) el.scrollTop = top;
     else if (top + rowHeight > el.scrollTop + height) el.scrollTop = top + rowHeight - height;
-  }, [reveal, rowHeight, height]);
+  }, [reveal, rowHeight, height, resetKey, count]);
 
   const rows: ReactNode[] = [];
   for (let i = from; i < to; i++) rows.push(renderRow(i));

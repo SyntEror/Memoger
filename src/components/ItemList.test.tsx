@@ -16,6 +16,7 @@ function summary(part: Partial<Summary> = {}): Summary {
     wholeDrive: true,
     totals: { files: 5, dirs: 2, diskBytes: 900, categoryBytes: new Array(12).fill(0), topLevel: [] },
     reconciliation: { used: 1000, scanned: 900, unaccounted: 100, unreadable: [] },
+    unreadable: [],
     driveTotal: 2000,
     driveFree: 1000,
     lastAccessRecorded: true,
@@ -39,6 +40,7 @@ function item(id: number, part: Partial<NodeInfo> = {}): Row {
     category: "other",
     owner: null,
     shared: false,
+    unreadable: false,
     linkTarget: null,
     ...part,
   };
@@ -205,4 +207,81 @@ it("clears the selection and reloads on a stale scan error", async () => {
   await waitFor(() => expect(mocked.getSummary).toHaveBeenCalledTimes(2));
   expect((await screen.findByRole("alert")).textContent).toMatch(/earlier scan/i);
   expect(screen.queryByRole("button", { name: "Open in File Explorer" })).toBeNull();
+});
+
+it("returns to the top with its rows loaded when the query changes", async () => {
+  serve(10_000, (i) => item(i + 1));
+  render(<App />);
+  await screen.findByText("item-1");
+  const list = screen.getByRole("listbox");
+  fireEvent.scroll(list, { target: { scrollTop: 1000 * 36 } });
+  await screen.findByText("item-1001");
+  await userEvent.selectOptions(screen.getByLabelText("Sort by"), "Name");
+  await waitFor(() => expect(lastQuery().sort).toBe("name"));
+  await waitFor(() => expect(list.scrollTop).toBe(0));
+  await within(list).findByText("item-1");
+  expect(within(list).queryByText("Loading…")).toBeNull();
+});
+
+it("acts on the item the panel shows, not on one still loading", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("C:\\item-1");
+  mocked.getItem.mockReturnValue(new Promise(() => {})); // the next detail never arrives
+  await userEvent.click(screen.getByText("beta"));
+  screen.getByText("C:\\item-1"); // still showing the first folder
+  await userEvent.click(screen.getByRole("button", { name: "Open in File Explorer" }));
+  expect(mocked.openInExplorer).toHaveBeenCalledWith({ scan: 1, node: 1 });
+  await userEvent.click(screen.getByRole("button", { name: "Scan only this folder" }));
+  expect(mocked.startScan).toHaveBeenCalledWith({ kind: "folder", item: { scan: 1, node: 1 } }, expect.any(Function));
+});
+
+it("removing the filter a group set goes back to the groups", async () => {
+  serve(1, (_i, query) =>
+    query.scope.kind === "groups"
+      ? { row: "group", key: "app", label: "app", diskSize: 800, count: 2 }
+      : item(1, { name: "main.rs" }),
+  );
+  render(<App />);
+  await screen.findByText("main.rs");
+  await userEvent.click(screen.getByRole("button", { name: "Grouped" }));
+  await userEvent.selectOptions(screen.getByLabelText("Group by"), "Owner");
+  await userEvent.dblClick(await screen.findByText("app"));
+  await waitFor(() => expect(lastQuery().filter.owner).toBe("app"));
+  await userEvent.click(screen.getByRole("button", { name: /Belongs to app/ }));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "groups", by: "owner" }));
+  expect(lastQuery().filter.owner ?? null).toBeNull();
+  const trail = screen.getByRole("navigation", { name: "Where you are" });
+  expect(within(trail).getByText("By owner").getAttribute("aria-current")).toBe("location");
+  expect(within(trail).queryByText("app")).toBeNull();
+});
+
+it("says when a folder could not be read", async () => {
+  const locked = item(1, { kind: "dir", name: "locked", diskSize: 0, itemCount: 0, unreadable: true });
+  serve(1, () => locked);
+  mocked.getItem.mockResolvedValue({ info: locked as NodeInfo, path: "C:\\locked", categoryBytes: new Array(12).fill(0) });
+  render(<App />);
+  await screen.findByText("C:\\locked");
+  within(screen.getByRole("listbox")).getByText(/could not be read/i);
+  screen.getByText(/Windows refused access to this folder/);
+  expect(screen.queryByText(/in 0 files/)).toBeNull();
+});
+
+it("a folder scan says it stands alone and lists the folders that refused access", async () => {
+  mocked.getSummary.mockResolvedValue(
+    summary({ root: "C:\\Users", wholeDrive: false, reconciliation: null, unreadable: ["C:\\Users\\other"] }),
+  );
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText(/Scanned on its own/);
+  await userEvent.click(screen.getByRole("button", { name: /1 folder could not be read/ }));
+  screen.getByText("C:\\Users\\other");
+});
+
+it("does not say nothing claims a folder that simply has no single owner", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("C:\\item-1"); // a folder with no owner of its own
+  screen.getByText(/No single owner/);
+  expect(screen.queryByText(/Nothing on this PC claims it/)).toBeNull();
 });

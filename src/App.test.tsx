@@ -31,6 +31,7 @@ function summary(part: Partial<Summary> = {}): Summary {
       unaccounted: 100,
       unreadable: ["C:\\System Volume Information", "C:\\Users\\someone-else"],
     },
+    unreadable: ["C:\\System Volume Information", "C:\\Users\\someone-else"],
     driveTotal: 2000,
     driveFree: 1000,
     lastAccessRecorded: true,

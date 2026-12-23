@@ -33,6 +33,7 @@ export default function App() {
         progress={m.progress}
         scanning={scanning}
         reconciliation={summary?.reconciliation ?? null}
+        unreadable={summary?.unreadable ?? []}
         error={m.error}
         onScan={m.startScan}
         onCancel={m.cancelScan}

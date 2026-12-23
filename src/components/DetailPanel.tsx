@@ -21,23 +21,26 @@ interface Props {
 
 /** Everything known about the selected row, and the way out to File Explorer. */
 export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onError }: Props) {
-  const [detail, setDetail] = useState<ItemDetail | null>(null);
+  // What is on screen, with the item it describes. The panel keeps showing it until the next
+  // one has loaded, so its buttons act on this item and never on the row just selected.
+  const [shown, setShown] = useState<{ item: ItemRef; detail: ItemDetail } | null>(null);
   const scan = selected?.scan;
   const node = selected?.node;
 
   useEffect(() => {
     if (scan === undefined || node === undefined) {
-      setDetail(null);
+      setShown(null);
       return;
     }
     let current = true;
-    api.getItem({ scan, node }).then((loaded) => current && setDetail(loaded), onError);
+    const item = { scan, node };
+    api.getItem(item).then((detail) => current && setShown({ item, detail }), onError);
     return () => {
       current = false;
     };
   }, [scan, node, onError]);
 
-  if (!selected || !detail) {
+  if (!selected || !shown || shown.item.scan !== selected.scan) {
     return (
       <aside className="detail" aria-label="Details">
         <p className="empty">Select a row to see where it is and what it belongs to.</p>
@@ -45,6 +48,7 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
     );
   }
 
+  const { item, detail } = shown;
   const { info, path, categoryBytes } = detail;
   const inside = CATEGORIES.map((category, i) => ({ category, bytes: categoryBytes[i] ?? 0 }))
     .filter((part) => part.bytes > 0)
@@ -56,11 +60,11 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
       <p className="mono detail-path">{path}</p>
 
       <div className="detail-actions">
-        <button type="button" className="button" onClick={() => api.openInExplorer(selected).catch(onError)}>
+        <button type="button" className="button" onClick={() => api.openInExplorer(item).catch(onError)}>
           Open in File Explorer
         </button>
         {info.kind === "dir" && (
-          <button type="button" className="button" onClick={() => onScanFolder(selected)}>
+          <button type="button" className="button" onClick={() => onScanFolder(item)}>
             Scan only this folder
           </button>
         )}
@@ -69,8 +73,14 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
       <dl className="facts">
         <dt className="label">Size on disk</dt>
         <dd>
-          <b className="fig">{formatBytes(info.diskSize)}</b>
-          {info.kind === "dir" && ` in ${formatCount(info.itemCount)} files`}
+          {info.unreadable ? (
+            <span className="quiet">Not known</span>
+          ) : (
+            <>
+              <b className="fig">{formatBytes(info.diskSize)}</b>
+              {info.kind === "dir" && ` in ${formatCount(info.itemCount)} files`}
+            </>
+          )}
         </dd>
         {info.kind === "file" && info.logicalSize !== info.diskSize && (
           <>
@@ -99,7 +109,11 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
               </span>
             </>
           ) : (
-            <span className="quiet">Unknown. Nothing on this PC claims it.</span>
+            <span className="quiet">
+              {info.kind === "dir"
+                ? "No single owner. Open it to see what each part belongs to."
+                : "Unknown. Nothing on this PC claims it."}
+            </span>
           )}
         </dd>
 
@@ -122,6 +136,9 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
         )}
       </dl>
 
+      {info.unreadable && (
+        <p className="note">Windows refused access to this folder, so what is inside is not counted.</p>
+      )}
       {info.kind === "link" && <p className="note">A link takes no space of its own. Memoger does not look inside it.</p>}
       {info.shared && (
         <p className="note">
