@@ -3,3 +3,4 @@
 pub mod winfs;
 pub mod category;
 pub mod zone;
+pub mod detect;
