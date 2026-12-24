@@ -1,6 +1,8 @@
 mod common;
 use common::*;
-use memoger_core::winfs::{is_name_surrogate, link_count, read_dir_raw};
+use memoger_core::winfs::{
+    create_private_dir, is_elevated, is_name_surrogate, link_count, owned_by_me, read_dir_raw, rename_no_replace,
+};
 
 #[test]
 fn lists_sizes_ids_and_kinds() {
@@ -95,4 +97,74 @@ fn link_count_is_the_number_of_names_a_file_has() {
     assert_eq!(link_count(&file).unwrap(), 2);
     assert_eq!(link_count(&t.path().join("b.bin")).unwrap(), 2);
     assert!(link_count(&t.path().join("missing.bin")).is_err());
+}
+
+#[test]
+fn rename_never_replaces() {
+    let t = tmp();
+    let at = |name: &str| t.path().join(name);
+    std::fs::write(at("a"), "one").unwrap();
+    std::fs::write(at("b"), "two").unwrap();
+    assert_eq!(rename_no_replace(&at("a"), &at("b")).unwrap_err().raw_os_error(), Some(183));
+    assert_eq!((std::fs::read(at("a")).unwrap(), std::fs::read(at("b")).unwrap()), (b"one".to_vec(), b"two".to_vec()));
+
+    // Folders too, even an empty one, which a plain rename may replace.
+    write(&at("full/f"), 3);
+    std::fs::create_dir(at("empty")).unwrap();
+    assert!(rename_no_replace(&at("full"), &at("empty")).is_err());
+    assert!(at("full/f").exists() && read_dir_raw(&at("empty")).unwrap().is_empty());
+
+    assert_eq!(rename_no_replace(&at("missing"), &at("c")).unwrap_err().raw_os_error(), Some(2));
+    rename_no_replace(&at("a"), &at("c")).unwrap();
+    assert!(!at("a").exists() && std::fs::read(at("c")).unwrap() == b"one");
+}
+
+#[test]
+fn rename_moves_a_folder_whose_paths_pass_260_characters() {
+    let t = tmp();
+    write(&deep(&t.path().join("from")).join("f.txt"), 5);
+    rename_no_replace(&t.path().join("from"), &t.path().join("to")).unwrap();
+    assert!(deep(&t.path().join("to")).join("f.txt").exists());
+    assert!(!t.path().join("from").exists());
+    // And a long path as the source and the target themselves.
+    let (from, to) = (deep(&t.path().join("to")).join("f.txt"), deep(&t.path().join("to")).join("g.txt"));
+    rename_no_replace(&from, &to).unwrap();
+    assert!(to.exists() && !from.exists());
+}
+
+#[test]
+fn elevation_agrees_with_what_windows_says_about_this_test_run() {
+    let out = std::process::Command::new("whoami").arg("/groups").output().unwrap();
+    let groups = String::from_utf8_lossy(&out.stdout).into_owned();
+    // The integrity label of an administrator's process, and of the system's.
+    let high = ["S-1-16-12288", "S-1-16-16384"].iter().any(|label| groups.contains(label));
+    assert!(groups.contains("S-1-16-"), "whoami names no integrity label");
+    assert_eq!(is_elevated(), high);
+}
+
+#[test]
+fn a_private_folder_takes_no_access_from_above() {
+    let t = tmp();
+    let dir = t.path().join("p");
+    create_private_dir(&dir).unwrap();
+    assert!(owned_by_me(&dir).unwrap());
+    let listed = |path: &std::path::Path| {
+        let out = std::process::Command::new("icacls").arg(path).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|line| line.contains(":(")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let entries = listed(&dir);
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(entries.iter().all(|entry| entry.contains("(F)") && !entry.contains("(I)")), "{entries:?}");
+    // What is made inside takes the same three and no others.
+    std::fs::write(dir.join("f"), "x").unwrap();
+    assert_eq!(std::fs::read(dir.join("f")).unwrap(), b"x");
+    assert_eq!(listed(&dir.join("f")).len(), 3);
+    assert_eq!(create_private_dir(&dir).unwrap_err().raw_os_error(), Some(183), "never takes over a folder that is there");
+}
+
+#[test]
+fn a_windows_folder_is_not_owned_by_me() {
+    let windows = std::env::var_os("SystemRoot").unwrap();
+    assert!(!owned_by_me(std::path::Path::new(&windows)).unwrap());
+    assert!(owned_by_me(&tmp().path().join("missing")).is_err());
 }

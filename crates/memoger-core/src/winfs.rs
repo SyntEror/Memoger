@@ -1,4 +1,5 @@
-//! Reads one directory listing straight from Windows.
+//! Reads one directory listing straight from Windows, and the few other things the standard
+//! library cannot do: a rename that never replaces, and a folder private to one account.
 //!
 //! This is the only file in the crate with `unsafe`. It opens the directory once and takes
 //! size on disk, dates and the file id of every entry from the listing itself, so files are
@@ -11,15 +12,27 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, HANDLE, NO_ERROR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree, NO_ERROR,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
+};
+use windows::Win32::Security::{
+    EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo,
     GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
+    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
 };
-use windows::core::PCWSTR;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// One entry of a directory listing, as Windows reports it.
 #[derive(Debug, Clone)]
@@ -184,6 +197,121 @@ pub fn link_count(file: &Path) -> io::Result<u32> {
     // SAFETY: the handle is open and `info` is valid for the call.
     unsafe { GetFileInformationByHandle(handle.0, &mut info) }?;
     Ok(info.nNumberOfLinks)
+}
+
+/// Renames within one volume. Fails, leaving both sides as they were, when `to` exists, when the
+/// volumes differ, or when Windows refuses. Never copies. Works past 260 characters.
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (verbatim(from)?, verbatim(to)?);
+    // Without MOVEFILE_REPLACE_EXISTING nothing is overwritten, without MOVEFILE_COPY_ALLOWED
+    // nothing is copied to another volume. Write-through: it is on the disk when this returns.
+    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call.
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_WRITE_THROUGH) }.map_err(win32)
+}
+
+/// The path in the form that is taken literally: see `verbatim`.
+pub fn literal(path: &Path) -> io::Result<PathBuf> {
+    let wide = verbatim(path)?;
+    Ok(OsString::from_wide(&wide[..wide.len() - 1]).into())
+}
+
+/// An error with the plain Windows code (5, 32, 183...), which the standard library knows.
+fn win32(error: windows::core::Error) -> io::Error {
+    let code = error.code().0 as u32;
+    if code >> 16 == 0x8007 { io::Error::from_raw_os_error((code & 0xFFFF) as i32) } else { error.into() }
+}
+
+/// One fact about the account this process runs as, in a buffer aligned for any of them.
+fn token(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+    let mut handle = HANDLE::default();
+    // SAFETY: the process handle is always valid and `handle` receives an open token.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) }.map_err(win32)?;
+    let handle = Owned(handle);
+    let mut buf = vec![0u64; 64]; // a user with the longest account id takes 84 bytes
+    let mut used = 0;
+    // SAFETY: the buffer is valid for the length given and the handle is open.
+    unsafe {
+        GetTokenInformation(handle.0, class, Some(buf.as_mut_ptr().cast()), (buf.len() * 8) as u32, &mut used)
+    }
+    .map_err(win32)?;
+    Ok(buf)
+}
+
+/// True when this process runs with administrator rights.
+pub fn is_elevated() -> bool {
+    // SAFETY: Windows filled the aligned buffer with a TOKEN_ELEVATION.
+    token(TokenElevation).is_ok_and(|buf| unsafe { (*buf.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0 })
+}
+
+/// The current account's id. It points into the buffer, so the buffer has to outlive it.
+fn account(buf: &[u64]) -> PSID {
+    // SAFETY: `token(TokenUser)` filled the aligned buffer with a TOKEN_USER.
+    unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+}
+
+/// Memory Windows allocated for an answer, freed when dropped.
+struct Local(*mut core::ffi::c_void);
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from a call documented to be freed with LocalFree, once.
+        unsafe { LocalFree(Some(HLOCAL(self.0))) };
+    }
+}
+
+/// Creates a folder that takes no access from the folder above it: full control for the
+/// current account, the system and administrators, and nobody else.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let path = verbatim(dir)?;
+    let user = token(TokenUser)?;
+    let mut text = PWSTR::null();
+    // SAFETY: the account id is valid while `user` lives; Windows allocates the text.
+    unsafe { ConvertSidToStringSidW(account(&user), &mut text) }.map_err(win32)?;
+    let _text = Local(text.0.cast());
+    // SAFETY: a NUL-terminated string that lives until `_text` is dropped.
+    let sid = unsafe { text.to_string() }.map_err(io::Error::other)?;
+    // Owned by the account even when run as administrator. P: nothing is inherited from above.
+    // OICI: what is made inside takes the same access.
+    let rights = HSTRING::from(format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `rights` is NUL-terminated and outlives the call; Windows allocates the answer.
+    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&rights, SDDL_REVISION_1, &mut descriptor, None) }
+        .map_err(win32)?;
+    let _descriptor = Local(descriptor.0);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
+    // SAFETY: the path is NUL-terminated and the descriptor lives until `_descriptor` is dropped.
+    unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) }.map_err(win32)
+}
+
+/// True when the current account owns the file or folder.
+pub fn owned_by_me(path: &Path) -> io::Result<bool> {
+    let wide = verbatim(path)?;
+    let user = token(TokenUser)?;
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the path is NUL-terminated; Windows allocates the descriptor `owner` points into.
+    let code = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code.0 as i32));
+    }
+    let _descriptor = Local(descriptor.0);
+    // SAFETY: both ids are valid: one while `_descriptor` lives, the other while `user` does.
+    Ok(unsafe { EqualSid(owner, account(&user)) }.is_ok())
 }
 
 struct Owned(HANDLE);
