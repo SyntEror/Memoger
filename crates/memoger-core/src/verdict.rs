@@ -6,6 +6,7 @@
 //! over all three.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::index::{Arena, NONE, NodeKind, Witness};
 use crate::rules::{Markers, RuleId, Verdict, build_output, may_be_build_output};
@@ -50,6 +51,7 @@ pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
     }
     arena.rules = rules;
     stop_folders_holding_something_unsafe(arena);
+    stop_folders_a_link_points_into(arena);
 }
 
 /// What a folder's listing says, from the names in it.
@@ -178,6 +180,143 @@ fn stop_folders_holding_something_unsafe(arena: &mut Arena) {
     rewrite(arena, &stopped);
 }
 
+/// A path as a key: lowercase, no trailing backslash.
+fn key(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
+}
+
+/// Where a link points, as a key. `folder` is the folder the link is in, asked for only when
+/// the target is relative. `.` and `..` are resolved by text: nothing is opened. `None` for a
+/// target Memoger cannot place.
+// ponytail: a link on another drive, or one whose target is a volume name, is not seen; resolve volume names if that ever matters
+fn target_key(target: &str, folder: impl FnOnce() -> String) -> Option<String> {
+    let target = target.replace('/', "\\");
+    let starts = |prefix: &str| target.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+    let bytes = target.as_bytes();
+    let full = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        target
+    } else if target.is_empty() || starts(r"\\") || starts("Volume{") || starts(r"UNC\") {
+        return None;
+    } else if starts(r"\") {
+        // From the root of the drive the link is on.
+        format!("{}{target}", folder().get(..2)?)
+    } else {
+        format!(r"{}\{target}", folder().trim_end_matches('\\'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in full.split('\\') {
+        match part {
+            "" | "." => {}
+            // Never above the drive.
+            ".." => parts.truncate(parts.len().saturating_sub(1).max(1)),
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("\\").to_lowercase())
+}
+
+/// The folder a link of this scan sits in.
+fn folder_of(arena: &Arena, link: u32) -> String {
+    arena.path(arena.nodes[link as usize].parent).to_string_lossy().into_owned()
+}
+
+/// The folder a link an earlier scan handed down sits in, from its path.
+fn folder_of_path(link: &str) -> String {
+    Path::new(link).parent().map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The links outside an item that point at it or into it: those of this scan in id order,
+/// then those an earlier scan handed down.
+pub(crate) fn links_into(arena: &Arena, id: u32) -> (Vec<u32>, Vec<&Witness>) {
+    if id as usize >= arena.nodes.len() {
+        return (Vec::new(), Vec::new());
+    }
+    let item = key(&arena.path(id));
+    let inside = |target: Option<String>| {
+        target.is_some_and(|t| t.strip_prefix(item.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+    };
+    let here = arena.link_targets.iter().filter(|(link, target)| {
+        inside(target_key(target, || folder_of(arena, *link))) && *link != id && !arena.is_under(*link, &[id])
+    });
+    let earlier = arena.outside_links.iter().filter(|link| {
+        let target = link.target.as_deref().unwrap_or_default();
+        inside(target_key(target, || folder_of_path(&link.path)))
+    });
+    (here.map(|(link, _)| *link).collect(), earlier.collect())
+}
+
+/// A link from elsewhere into a Safe folder means something depends on it: the folder, and
+/// everything in it, becomes Review. A link inside the same folder goes with it, and so does
+/// one between two build-output folders of one project, which one install command recreates.
+fn stop_folders_a_link_points_into(arena: &mut Arena) {
+    if arena.link_targets.is_empty() && arena.outside_links.is_empty() {
+        return;
+    }
+    let safe = |id: u32| RuleId::from_u8(arena.rules[id as usize]).verdict() == Verdict::Safe;
+    // The topmost Safe items by path. By now nothing Safe holds anything that is not.
+    let mut tops: HashMap<String, u32> = HashMap::new();
+    for id in 0..arena.nodes.len() as u32 {
+        let parent = arena.nodes[id as usize].parent;
+        if safe(id) && (parent == NONE || !safe(parent)) {
+            tops.insert(key(&arena.path(id)), id);
+        }
+    }
+    if tops.is_empty() {
+        return;
+    }
+    // One lookup per folder of the target's path, never a walk through a folder's children:
+    // a drive with pnpm on it holds hundreds of thousands of links.
+    let pointed_at = |target: Option<String>| -> Option<u32> {
+        let target = target?;
+        let mut at = target.as_str();
+        loop {
+            if let Some(&top) = tops.get(at) {
+                return Some(top);
+            }
+            at = &at[..at.rfind('\\')?];
+        }
+    };
+
+    let mut stopped: HashMap<u32, Vec<Witness>> = HashMap::new();
+    let mut excused = Vec::new();
+    for (link, target) in &arena.link_targets {
+        let Some(folder) = pointed_at(target_key(target, || folder_of(arena, *link))) else { continue };
+        // The topmost Safe folder the link itself sits in.
+        let (mut around, mut at) = (NONE, arena.nodes[*link as usize].parent);
+        while at != NONE && safe(at) {
+            (around, at) = (at, arena.nodes[at as usize].parent);
+        }
+        if around == folder {
+            continue;
+        }
+        if around != NONE {
+            let (from, to) = (&arena.nodes[around as usize], &arena.nodes[folder as usize]);
+            let build_output = |id: u32| RuleId::from_u8(arena.rules[id as usize]).is_build_output();
+            if build_output(around) && build_output(folder) && from.owner != 0 && from.owner == to.owner {
+                excused.push(*link);
+                continue;
+            }
+        }
+        let seen = stopped.entry(folder).or_default();
+        if seen.len() < WITNESSES {
+            seen.push(Witness { path: arena.path(*link).to_string_lossy().into_owned(), target: Some(target.clone()) });
+        }
+    }
+    // What an earlier scan saw is outside this one by definition.
+    for link in &arena.outside_links {
+        let target = link.target.as_deref().unwrap_or_default();
+        let Some(folder) = pointed_at(target_key(target, || folder_of_path(&link.path))) else { continue };
+        let seen = stopped.entry(folder).or_default();
+        if seen.len() < WITNESSES {
+            seen.push(link.clone());
+        }
+    }
+
+    arena.excused_links = excused;
+    rewrite(arena, &stopped.keys().map(|&folder| (folder, RuleId::LinkedInto)).collect());
+    arena.witnesses.extend(stopped);
+}
+
 /// Gives each folder in `stopped`, and everything Safe in it, the rule named for it.
 fn rewrite(arena: &mut Arena, stopped: &HashMap<u32, RuleId>) {
     if stopped.is_empty() {
@@ -237,10 +376,11 @@ mod tests {
         Zone { child_owner: true, ..ruled(path, RuleId::ProgramsRoot) }
     }
 
-    /// `C:\` holding `code\app`, a project with full proof for its node_modules.
+    /// `C:\` holding `code\app`, a project with full proof for its node_modules, and `other`,
+    /// which a test lists itself.
     fn with_project(zones: Vec<Zone>) -> Tree {
         let mut t = Tree::new(r"C:\", zones);
-        t.list(r"C:\", vec![dir("code", 0)]).list(r"C:\code", vec![dir("app", 0)]);
+        t.list(r"C:\", vec![dir("code", 0), dir("other", 0)]).list(r"C:\code", vec![dir("app", 0)]);
         project(&mut t, r"C:\code\app");
         t
     }
@@ -712,6 +852,8 @@ mod tests {
             unsafe_inside(RuleId::Unverified),
             links(),
             judged_index(NOW),
+            linked_from_elsewhere(r"C:\code\app\node_modules\x"),
+            workspace().finish(&[]),
         ];
         for (n, i) in fixtures.iter().enumerate() {
             for id in (0..i.len() as u32).map(NodeId) {
@@ -902,5 +1044,325 @@ mod tests {
         builder.add_listing(root, vec![file("a.js", 0, 3)]);
         let i = builder.finish(&[], 0);
         assert_eq!(v(&i, r"C:\code\app\node_modules\a.js"), safe(RuleId::NodeModules));
+    }
+
+    // Links that point in.
+
+    fn witness(path: &str, target: &str) -> Witness {
+        Witness { path: path.into(), target: Some(target.into()) }
+    }
+
+    /// The project of `with_project`, and `C:\other\j` linking to `target`.
+    fn linked_from_elsewhere(target: &str) -> Index {
+        let mut t = with_project(vec![]);
+        t.list(r"C:\other", vec![link("j", target)]);
+        t.finish(&[])
+    }
+
+    #[test]
+    fn a_link_from_elsewhere_downgrades() {
+        let i = linked_from_elsewhere(r"C:\code\app\node_modules\x");
+        for path in [r"C:\code\app\node_modules", r"C:\code\app\node_modules\x", r"C:\code\app\node_modules\x\index.js"] {
+            assert_eq!(v(&i, path), review(RuleId::LinkedInto), "{path}");
+        }
+        let seen = [witness(r"C:\other\j", r"C:\code\app\node_modules\x")];
+        assert_eq!(i.witnesses(find(&i, r"C:\code\app\node_modules")), seen);
+        assert_eq!(i.witnesses(find(&i, r"C:\code\app\node_modules\x\index.js")), seen);
+        assert_eq!(v(&i, r"C:\other\j"), review(RuleId::Link));
+        assert_eq!(v(&i, r"C:\code\app"), review(RuleId::Default));
+    }
+
+    #[test]
+    fn a_link_at_the_folder_itself_downgrades_and_letter_case_does_not_matter() {
+        let i = linked_from_elsewhere(r"c:\CODE\App\NODE_MODULES");
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x\index.js"), review(RuleId::LinkedInto));
+    }
+
+    #[test]
+    fn a_link_to_a_missing_place_inside_still_counts() {
+        let i = linked_from_elsewhere(r"C:\code\app\node_modules\gone\deeper");
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), review(RuleId::LinkedInto));
+    }
+
+    #[test]
+    fn a_link_into_a_review_or_keep_folder_changes_nothing() {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Windows", RuleId::System)]);
+        t.list(r"C:\", vec![dir("code", 0), dir("Windows", 0), dir("media", 0), dir("other", 0)]);
+        t.list(r"C:\code", vec![dir("app", 0)]);
+        project(&mut t, r"C:\code\app");
+        t.list(r"C:\Windows", vec![file("notepad.exe", 0, 50)]).list(r"C:\media", vec![file("clip.mp4", 0, 500)]);
+        t.list(
+            r"C:\other",
+            vec![
+                link("a", r"C:\media"),
+                link("b", r"C:\Windows\notepad.exe"),
+                // The folder around a safe one: the link does not point into the safe one.
+                link("c", r"C:\code\app"),
+                // A name that only starts like the safe folder's.
+                link("d", r"C:\code\app\node_modules_old\x"),
+            ],
+        );
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\media\clip.mp4"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\Windows\notepad.exe"), keep(RuleId::System));
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), safe(RuleId::NodeModules));
+        assert!(i.witnesses(find(&i, r"C:\media")).is_empty());
+        assert!(i.witnesses(find(&i, r"C:\code\app\node_modules")).is_empty());
+        assert_eq!(i.links_into(find(&i, r"C:\code\app\node_modules"), 5).1, 0);
+        assert_eq!(i.links_into(find(&i, r"C:\code\app"), 5).1, 2);
+    }
+
+    #[test]
+    fn a_link_memoger_cannot_place_changes_nothing() {
+        // ponytail limits: a volume name and a network path are not resolved.
+        for target in [r"Volume{0e8d6cbb-0000-0000-0000-100000000000}\code\app\node_modules", r"UNC\server\share\x", "", r"\\server\share\x"] {
+            let i = linked_from_elsewhere(target);
+            assert_eq!(v(&i, r"C:\code\app\node_modules"), safe(RuleId::NodeModules), "{target:?}");
+        }
+        // More steps up than there are folders: stays at the drive, and still finds the folder.
+        let i = linked_from_elsewhere(r"..\..\..\..\code\app\node_modules\x");
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), review(RuleId::LinkedInto));
+    }
+
+    #[test]
+    fn a_link_inside_the_same_folder_does_not_count() {
+        let i = links(); // node_modules\dep -> node_modules\.pnpm\dep
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\dep"), safe(RuleId::NodeModules));
+        assert!(i.witnesses(find(&i, r"C:\code\app\node_modules")).is_empty());
+
+        // The same for a safe folder that is nobody's build output.
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\store", RuleId::PackageCache)]);
+        t.list(r"C:\", vec![dir("store", 0)]);
+        t.list(r"C:\store", vec![dir("files", 0), link("latest", r"C:\store\files")]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\store"), safe(RuleId::PackageCache));
+        assert_eq!(v(&i, r"C:\store\latest"), safe(RuleId::PackageCache));
+    }
+
+    /// A pnpm-style workspace: `C:\mono` is a repository whose node_modules holds the real
+    /// packages, and `packages\web\node_modules\dep` links to one of them. `C:\other` is not
+    /// listed yet.
+    fn workspace() -> Tree {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("mono", 0), dir("other", 0)]);
+        t.list(r"C:\mono", vec![dir(".git", 0), file("package.json", 0, 1), dir("node_modules", 0), dir("packages", 0), dir("tools", 0)]);
+        t.list(r"C:\mono\node_modules", vec![dir(".pnpm", 0)]);
+        t.list(r"C:\mono\node_modules\.pnpm", vec![dir("dep", 0)]);
+        t.list(r"C:\mono\node_modules\.pnpm\dep", vec![file("index.js", 0, 100)]);
+        t.list(r"C:\mono\packages", vec![dir("web", 0)]);
+        t.list(r"C:\mono\packages\web", vec![file("package.json", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\mono\packages\web\node_modules", vec![link("dep", r"C:\mono\node_modules\.pnpm\dep")]);
+        t
+    }
+
+    #[test]
+    fn the_workspace_exception_holds() {
+        let i = workspace().finish(&[]);
+        assert_eq!(v(&i, r"C:\mono\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\mono\node_modules\.pnpm\dep\index.js"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\mono\packages\web\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\mono\packages\web\node_modules\dep"), safe(RuleId::NodeModules));
+        assert!(i.witnesses(find(&i, r"C:\mono\node_modules")).is_empty());
+    }
+
+    #[test]
+    fn a_link_from_another_project_still_downgrades() {
+        let mut t = workspace();
+        t.list(r"C:\other", vec![file("package.json", 0, 1), file("yarn.lock", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\other\node_modules", vec![link("dep", r"C:\mono\node_modules\.pnpm\dep")]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\mono\node_modules"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\mono\node_modules\.pnpm\dep\index.js"), review(RuleId::LinkedInto));
+        // Only the link from the other project is the reason; the workspace's own is not.
+        let seen = [witness(r"C:\other\node_modules\dep", r"C:\mono\node_modules\.pnpm\dep")];
+        assert_eq!(i.witnesses(find(&i, r"C:\mono\node_modules")), seen);
+        // The folders the links sit in lose nothing.
+        assert_eq!(v(&i, r"C:\other\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\mono\packages\web\node_modules"), safe(RuleId::NodeModules));
+    }
+
+    #[test]
+    fn the_exception_needs_two_build_outputs_of_one_project() {
+        // A link from a plain folder of the same repository is not covered.
+        let mut t = workspace();
+        t.list(r"C:\mono\tools", vec![link("dep", r"C:\mono\node_modules\.pnpm\dep")]);
+        assert_eq!(v(&t.finish(&[]), r"C:\mono\node_modules"), review(RuleId::LinkedInto));
+    }
+
+    #[test]
+    fn the_exception_is_only_for_build_output() {
+        // A cache its maker tagged, inside the project: no install command recreates it, so a
+        // link between it and node_modules counts in both directions.
+        let tagged = |from: &str, to: &str| {
+            let mut t = Tree::new(r"C:\", vec![]);
+            t.list(r"C:\", vec![dir("app", 0)]);
+            t.list(r"C:\app", vec![dir(".git", 0), file("package.json", 0, 1), dir("node_modules", 0), dir("cache", 0)]);
+            t.list(r"C:\app\node_modules", vec![dir("x", 0)]);
+            t.list(r"C:\app\cache", vec![file("CACHEDIR.TAG", 0, 43), dir("blob", 0)]);
+            t.tag(r"C:\app\cache");
+            let (folder, _) = from.rsplit_once('\\').unwrap();
+            t.list(folder, vec![link("j", to)]);
+            t.finish(&[])
+        };
+        let i = tagged(r"C:\app\node_modules\x\j", r"C:\app\cache\blob");
+        assert_eq!(v(&i, r"C:\app\cache"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\app\node_modules"), safe(RuleId::NodeModules));
+        let i = tagged(r"C:\app\cache\blob\j", r"C:\app\node_modules\x");
+        assert_eq!(v(&i, r"C:\app\node_modules"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\app\cache"), safe(RuleId::CacheDirTag));
+    }
+
+    #[test]
+    fn a_relative_link_target_is_resolved() {
+        let mut t = workspace();
+        t.list(r"C:\mono\tools", vec![dir("cli", 0)]);
+        t.list(r"C:\mono\tools\cli", vec![link("dep", r"..\..\node_modules\.pnpm\.\dep")]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\mono\node_modules"), review(RuleId::LinkedInto));
+        // The witness shows the target as the link holds it.
+        let seen = [witness(r"C:\mono\tools\cli\dep", r"..\..\node_modules\.pnpm\.\dep")];
+        assert_eq!(i.witnesses(find(&i, r"C:\mono\node_modules")), seen);
+
+        // From the root of the link's own drive, and with forward slashes.
+        for target in [r"\mono\node_modules\.pnpm", "C:/mono/node_modules/.pnpm/dep"] {
+            let mut t = workspace();
+            t.list(r"C:\other", vec![link("j", target)]);
+            assert_eq!(v(&t.finish(&[]), r"C:\mono\node_modules"), review(RuleId::LinkedInto), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_link_into_a_package_cache_downgrades_it() {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\store", RuleId::PackageCache)]);
+        t.list(r"C:\", vec![dir("app", 0), dir("store", 0)]);
+        t.list(r"C:\app", vec![file("package.json", 0, 1), file("bun.lock", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\app\node_modules", vec![link("x", r"C:\store\links\x")]);
+        t.list(r"C:\store", vec![dir("links", 0)]).list(r"C:\store\links", vec![dir("x", 0)]);
+        t.list(r"C:\store\links\x", vec![file("index.js", 0, 100)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\store"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\store\links\x\index.js"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\app\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\app\node_modules\x"), safe(RuleId::NodeModules));
+    }
+
+    #[test]
+    fn a_link_at_a_safe_file_downgrades_the_file() {
+        let old = |e| aged(e, NOW, 30, 30);
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Temp", RuleId::Temp)]);
+        t.list(r"C:\", vec![dir("Temp", 0), dir("other", 0)]);
+        t.list(r"C:\Temp", vec![old(file("a.tmp", 0, 5)), old(file("b.tmp", 0, 5))]);
+        t.list(r"C:\other", vec![link("j", r"C:\Temp\a.tmp")]);
+        let i = t.finish_at(&[], NOW);
+        assert_eq!(v(&i, r"C:\Temp\a.tmp"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\Temp\b.tmp"), safe(RuleId::TempOld));
+        assert_eq!(i.witnesses(find(&i, r"C:\Temp\a.tmp")), [witness(r"C:\other\j", r"C:\Temp\a.tmp")]);
+    }
+
+    #[test]
+    fn links_into_lists_what_points_at_an_item() {
+        let i = linked_from_elsewhere(r"C:\code\app\node_modules\x");
+        let seen = vec![witness(r"C:\other\j", r"C:\code\app\node_modules\x")];
+        assert_eq!(i.links_into(find(&i, r"C:\code\app"), 5), (seen.clone(), 1));
+        assert_eq!(i.links_into(find(&i, r"C:\code\app\node_modules\x"), 5), (seen.clone(), 1));
+        assert_eq!(i.links_into(find(&i, r"C:\"), 5), (vec![], 0), "the link is inside the drive itself");
+        assert_eq!(i.links_into(find(&i, r"C:\other"), 5), (vec![], 0));
+        assert_eq!(i.links_into(find(&i, r"C:\code\app\package.json"), 5), (vec![], 0));
+        assert_eq!(i.links_into(find(&i, r"C:\other\j"), 5), (vec![], 0), "a link is not what it points at");
+        assert_eq!(i.links_into(NodeId(9_999), 5), (vec![], 0));
+
+        // A link inside the item itself is not listed; the same link is, for a folder it is outside of.
+        let i = links();
+        assert_eq!(i.links_into(find(&i, r"C:\code\app\node_modules"), 5), (vec![], 0));
+        let inner = vec![witness(r"C:\code\app\node_modules\dep", r"C:\code\app\node_modules\.pnpm\dep")];
+        assert_eq!(i.links_into(find(&i, r"C:\code\app\node_modules\.pnpm"), 5), (inner, 1));
+
+        // The workspace's own link changes no verdict, and is still listed.
+        let i = workspace().finish(&[]);
+        let own = vec![witness(r"C:\mono\packages\web\node_modules\dep", r"C:\mono\node_modules\.pnpm\dep")];
+        assert_eq!(i.links_into(find(&i, r"C:\mono\node_modules"), 5), (own, 1));
+    }
+
+    #[test]
+    fn a_folder_names_five_links_and_counts_them_all() {
+        let mut t = with_project(vec![]);
+        t.list(r"C:\other", (0..7).map(|n| link(&format!("j{n}"), r"C:\code\app\node_modules\x")).collect());
+        let i = t.finish(&[]);
+        let node_modules = find(&i, r"C:\code\app\node_modules");
+        assert_eq!(i.witnesses(node_modules).len(), 5);
+        assert_eq!(i.witnesses(node_modules)[0], witness(r"C:\other\j0", r"C:\code\app\node_modules\x"));
+        let (listed, all) = i.links_into(node_modules, 3);
+        assert_eq!((listed.len(), all), (3, 7));
+        assert_eq!(listed[2], witness(r"C:\other\j2", r"C:\code\app\node_modules\x"));
+    }
+
+    #[test]
+    fn a_folder_scanned_alone_remembers_links_from_outside() {
+        let whole = linked_from_elsewhere(r"C:\code\app\node_modules\x");
+        let seen = [witness(r"C:\other\j", r"C:\code\app\node_modules\x")];
+        let above = whole.inherited(find(&whole, r"C:\code\app")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\code\app", Classifier::new(vec![]), above);
+        project(&mut alone, r"C:\code\app");
+        let i = alone.finish(&[]);
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), review(RuleId::LinkedInto));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x\index.js"), review(RuleId::LinkedInto));
+        assert_eq!(i.witnesses(find(&i, r"C:\code\app\node_modules")), seen);
+        assert_eq!(i.links_into(find(&i, r"C:\code\app\node_modules"), 5), (seen.to_vec(), 1));
+        assert_eq!(i.links_into(find(&i, r"C:\code\app\package.json"), 5), (vec![], 0));
+
+        // And one scan further down, from the scan that only knew it second-hand.
+        let above = i.inherited(find(&i, r"C:\code\app\node_modules")).unwrap();
+        let mut deeper = Tree::inheriting(r"C:\code\app\node_modules", Classifier::new(vec![]), above);
+        deeper.list(r"C:\code\app\node_modules", vec![dir("x", 0)]);
+        let i = deeper.finish(&[]);
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), review(RuleId::Default), "it was not Safe, so nothing vouches for it");
+        assert_eq!(i.links_into(i.root(), 5), (seen.to_vec(), 1));
+
+        // A folder the link does not point into hears nothing of it.
+        let mut t = with_project(vec![]);
+        t.list(r"C:\other", vec![link("j", r"C:\code\app\node_modules\x"), dir("d", 0)]);
+        let whole = t.finish(&[]);
+        let above = whole.inherited(find(&whole, r"C:\other\d")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\other\d", Classifier::new(vec![]), above);
+        alone.list(r"C:\other\d", vec![]);
+        let i = alone.finish(&[]);
+        assert_eq!(i.links_into(i.root(), 5), (vec![], 0));
+    }
+
+    #[test]
+    fn the_workspace_exception_survives_a_folder_scan() {
+        let whole = workspace().finish(&[]);
+        let above = whole.inherited(find(&whole, r"C:\mono\node_modules")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\mono\node_modules", Classifier::new(vec![]), above);
+        alone.list(r"C:\mono\node_modules", vec![dir(".pnpm", 0)]);
+        alone.list(r"C:\mono\node_modules\.pnpm", vec![dir("dep", 0)]);
+        let i = alone.finish(&[]);
+        assert_eq!(v(&i, r"C:\mono\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\mono\node_modules\.pnpm\dep"), safe(RuleId::NodeModules));
+    }
+
+    #[test]
+    #[ignore = "a timing: cargo test --release -- --ignored"]
+    fn two_hundred_thousand_links_settle_within_two_seconds() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("mono", 0)]);
+        t.list(r"C:\mono", vec![dir(".git", 0), file("package.json", 0, 1), dir("node_modules", 0), dir("packages", 0)]);
+        t.list(r"C:\mono\node_modules", vec![dir(".pnpm", 0)]);
+        t.list(r"C:\mono\node_modules\.pnpm", (0..100).map(|n| dir(&format!("dep{n}"), 0)).collect());
+        t.list(r"C:\mono\packages", (0..2_000).map(|n| dir(&format!("p{n}"), 0)).collect());
+        for package in 0..2_000 {
+            let root = format!(r"C:\mono\packages\p{package}");
+            t.list(&root, vec![file("package.json", 0, 1), dir("node_modules", 0)]);
+            let links = (0..100).map(|n| link(&format!("dep{n}"), &format!(r"C:\mono\node_modules\.pnpm\dep{n}")));
+            t.list(&format!(r"{root}\node_modules"), links.collect());
+        }
+        let started = std::time::Instant::now();
+        let i = t.finish(&[]);
+        let took = started.elapsed();
+        assert_eq!(v(&i, r"C:\mono\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(i.links_into(find(&i, r"C:\mono\node_modules"), 5).1, 200_000);
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
     }
 }

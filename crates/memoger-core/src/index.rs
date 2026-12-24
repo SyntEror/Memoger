@@ -152,6 +152,9 @@ pub struct Inherited {
     claimed_by: Option<String>,
     created_ms: i64,
     modified_ms: i64,
+    /// Every link outside the folder that points into it, except those the scan found to be
+    /// between two build-output folders of one project.
+    links: Vec<Witness>,
 }
 
 /// What a folder passes down to the things inside it.
@@ -192,7 +195,13 @@ pub(crate) struct Arena {
     /// Every name, back to back.
     names: String,
     exact_names: HashMap<u32, OsString>,
-    link_targets: HashMap<u32, String>,
+    /// Each link and where it points, in id order.
+    pub(crate) link_targets: Vec<(u32, String)>,
+    /// Links outside this scan that point into it: an earlier scan of more of the drive saw them.
+    pub(crate) outside_links: Vec<Witness>,
+    /// Links that point from one build-output folder of a project into another of the same
+    /// project, in id order: they cost no folder its verdict. Filled in by `verdict::judge`.
+    pub(crate) excused_links: Vec<u32>,
     pub(crate) owners: Vec<Owner>,
     unreadable: Vec<u32>,
     /// Each project's owner and the folder it starts at, in owner order. A project is its own
@@ -234,6 +243,11 @@ impl Arena {
         path
     }
 
+    fn link_target(&self, id: u32) -> Option<&str> {
+        let at = self.link_targets.binary_search_by_key(&id, |(link, _)| *link).ok()?;
+        Some(&self.link_targets[at].1)
+    }
+
     pub(crate) fn children(&self, id: u32) -> &[NodeId] {
         match self.nodes.get(id as usize) {
             Some(node) if node.dir != NONE => &self.dirs[node.dir as usize].children,
@@ -256,7 +270,7 @@ impl Arena {
         Some(at)
     }
 
-    fn is_under(&self, id: u32, folders: &[u32]) -> bool {
+    pub(crate) fn is_under(&self, id: u32, folders: &[u32]) -> bool {
         let mut at = self.nodes[id as usize].parent;
         while at != NONE {
             if folders.contains(&at) {
@@ -320,6 +334,7 @@ impl IndexBuilder {
         // `TempOld` is not taken over: it is judged again from the dates.
         let proven = above.own.verdict() == Verdict::Safe && above.own != RuleId::TempOld;
         builder.arena.root_rule = proven.then_some(above.own);
+        builder.arena.outside_links = above.links;
         let ctx = Ctx {
             category: above.category,
             owner,
@@ -343,7 +358,9 @@ impl IndexBuilder {
                 dirs: Vec::new(),
                 names: String::new(),
                 exact_names: HashMap::new(),
-                link_targets: HashMap::new(),
+                link_targets: Vec::new(),
+                outside_links: Vec::new(),
+                excused_links: Vec::new(),
                 owners: Vec::new(),
                 unreadable: Vec::new(),
                 project_roots: Vec::new(),
@@ -434,7 +451,7 @@ impl IndexBuilder {
                     &entry,
                 );
                 if let Some(target) = &entry.link_target {
-                    self.arena.link_targets.insert(id, target.to_string_lossy().into_owned());
+                    self.arena.link_targets.push((id, target.to_string_lossy().into_owned()));
                 }
                 id
             } else if entry.is_dir() {
@@ -783,7 +800,7 @@ impl Index {
             owner: self.owner(node).cloned(),
             shared: node.flags & SHARED != 0,
             unreadable: node.flags & UNREADABLE != 0,
-            link_target: self.arena.link_targets.get(&id.0).cloned(),
+            link_target: self.arena.link_target(id.0).map(str::to_owned),
             verdict: RuleId::from_u8(self.arena.rules[id.0 as usize]).verdict(),
         })
     }
@@ -807,6 +824,21 @@ impl Index {
         roots.binary_search_by_key(&owner, |root| root.0).ok().map(|at| NodeId(roots[at].1))
     }
 
+    /// The links outside this item that point at it or into it: at most `limit` of them, and
+    /// how many there are in all. Includes the ones an earlier scan handed down.
+    pub fn links_into(&self, id: NodeId, limit: usize) -> (Vec<Witness>, usize) {
+        let (here, earlier) = crate::verdict::links_into(&self.arena, id.0);
+        let all = here.len() + earlier.len();
+        let listed = here.iter().map(|&link| self.witness(link)).chain(earlier.into_iter().cloned());
+        (listed.take(limit).collect(), all)
+    }
+
+    /// A link of this scan, as something to show.
+    fn witness(&self, link: u32) -> Witness {
+        let path = self.arena.path(link).to_string_lossy().into_owned();
+        Witness { path, target: self.arena.link_target(link).map(str::to_owned) }
+    }
+
     /// What cost the folder around this item its Safe verdict. At most five.
     pub fn witnesses(&self, id: NodeId) -> &[Witness] {
         let mut at = id.0;
@@ -828,6 +860,9 @@ impl Index {
     pub fn inherited(&self, id: NodeId) -> Option<Inherited> {
         let node = self.arena.nodes.get(id.0 as usize)?;
         let ctx = self.arena.dirs.get(node.dir as usize)?.ctx;
+        let (here, earlier) = crate::verdict::links_into(&self.arena, id.0);
+        let counted = here.iter().filter(|link| self.arena.excused_links.binary_search(link).is_err());
+        let links = counted.map(|&link| self.witness(link)).chain(earlier.into_iter().cloned()).collect();
         Some(Inherited {
             category: ctx.category,
             owner: ctx.owner.checked_sub(1).map(|i| self.arena.owners[i as usize].clone()),
@@ -841,6 +876,7 @@ impl Index {
             claimed_by: self.arena.claims.get(&ctx.owner).cloned(),
             created_ms: node.created as i64 * 1000,
             modified_ms: node.modified as i64 * 1000,
+            links,
         })
     }
 
