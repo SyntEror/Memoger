@@ -20,6 +20,10 @@ const WITNESSES: usize = 5;
 const FRESH: u8 = 1;
 /// Something in the folder, at any depth, is a folder Windows would not list.
 const UNREAD: u8 = 2;
+/// In a Temp folder: this folder is, or is part of, one thing that is still in use. A folder
+/// that holds files is one thing (a clone, an unpacked program): how old one part of it is
+/// says nothing about whether the rest needs it. A folder of folders only is not.
+const IN_USE: u8 = 4;
 
 /// Gives every item its rule. `IndexBuilder::finish` calls it once every size is settled.
 pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
@@ -39,6 +43,22 @@ pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
         }
         if node.parent != NONE {
             holds[node.parent as usize] |= holds[id];
+        }
+    }
+
+    for id in 0..count {
+        let node = &arena.nodes[id];
+        if node.kind() != NodeKind::Dir {
+            continue;
+        }
+        let ctx = &arena.dirs[node.dir as usize].ctx;
+        if ctx.rule != RuleId::Temp || ctx.zone_root {
+            continue;
+        }
+        let around = if node.parent == NONE { arena.root_in_use } else { holds[node.parent as usize] & IN_USE != 0 };
+        let holds_files = || arena.children(id as u32).iter().any(|c| arena.nodes[c.0 as usize].kind() == NodeKind::File);
+        if around || (holds[id] & (FRESH | UNREAD) != 0 && holds_files()) {
+            holds[id] |= IN_USE;
         }
     }
 
@@ -63,6 +83,24 @@ pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
             arena.dirs[above].kept = kept;
         }
     }
+}
+
+/// Whether a folder in Temp is part of something in use, for a scan of that folder alone, which
+/// cannot see the rest of it. The same answer `judge` came to.
+pub(crate) fn in_use_around(arena: &Arena, id: u32) -> bool {
+    let mut at = arena.nodes[id as usize].parent;
+    while at != NONE {
+        let dir = &arena.dirs[arena.nodes[at as usize].dir as usize];
+        if dir.ctx.rule != RuleId::Temp || dir.ctx.zone_root {
+            return false;
+        }
+        let holds_files = arena.children(at).iter().any(|c| arena.nodes[c.0 as usize].kind() == NodeKind::File);
+        if holds_files && RuleId::from_u8(arena.rules[at as usize]).verdict() != Verdict::Safe {
+            return true;
+        }
+        at = arena.nodes[at as usize].parent;
+    }
+    arena.root_in_use
 }
 
 /// What a folder's listing says, from the names in it.
@@ -97,11 +135,14 @@ fn decide(arena: &Arena, rules: &[u8], holds: &[u8], beside: &mut (u32, Markers)
         return base;
     }
     if base == Temp {
-        // The Temp folder itself is never removed. Below it, age decides.
+        // The Temp folder itself is never removed. Below it, age decides, of the whole thing.
+        let around = if parent == NONE { arena.root_in_use } else { holds[parent as usize] & IN_USE != 0 };
         return if own.is_some_and(|own| own.zone_root) || holds[id as usize] & FRESH != 0 {
             Temp
         } else if holds[id as usize] & UNREAD != 0 {
             Unread
+        } else if around {
+            Temp
         } else {
             TempOld
         };
@@ -765,7 +806,7 @@ mod tests {
         assert_eq!(v(&i, r"C:\L\Temp\undated.tmp"), review(RuleId::Temp)); // a missing date is never "old"
         assert_eq!(v(&i, r"C:\L\Temp\dir"), review(RuleId::Temp));
         assert_eq!(v(&i, r"C:\L\Temp\dir\deep"), review(RuleId::Temp));
-        assert_eq!(v(&i, r"C:\L\Temp\dir\sibling.tmp"), safe(RuleId::TempOld));
+        assert_eq!(v(&i, r"C:\L\Temp\dir\sibling.tmp"), review(RuleId::Temp)); // old, but beside something in use
         assert_eq!(v(&i, r"C:\L\Temp\olddir"), safe(RuleId::TempOld));
         assert_eq!(v(&i, r"C:\L\Temp\olddir\sub\b.tmp"), safe(RuleId::TempOld));
         assert_eq!(v(&i, r"C:\L\Temp\olddir\k"), safe(RuleId::TempOld)); // a link goes with its folder
@@ -963,7 +1004,7 @@ mod tests {
         let i = alone.finish_at(&[], NOW);
         assert_eq!(v(&i, r"C:\L\Temp\olddir"), review(RuleId::Temp));
         assert_eq!(v(&i, r"C:\L\Temp\olddir\today.tmp"), review(RuleId::Temp));
-        assert_eq!(v(&i, r"C:\L\Temp\olddir\a.tmp"), safe(RuleId::TempOld));
+        assert_eq!(v(&i, r"C:\L\Temp\olddir\a.tmp"), review(RuleId::Temp));
 
         // Still old: the folder's own dates came along from the earlier scan.
         let mut alone = Tree::inheriting(r"C:\L\Temp\olddir", Classifier::new(vec![]), above);
@@ -978,6 +1019,49 @@ mod tests {
         let i = alone.finish_at(&[], NOW);
         assert_eq!(v(&i, r"C:\L\Temp"), review(RuleId::Temp));
         assert_eq!(v(&i, r"C:\L\Temp\old.tmp"), safe(RuleId::TempOld));
+    }
+
+    /// Temp\tool holds only folders. In it: a clone someone works in, whose packs never change,
+    /// and one nobody has touched.
+    fn temp_clones() -> Index {
+        let old = |e| aged(e, NOW, 30, 30);
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Temp", RuleId::Temp)]);
+        t.list(r"C:\", vec![old(dir("Temp", 0))]).list(r"C:\Temp", vec![old(dir("tool", 0)), old(file("loose.tmp", 0, 5))]);
+        t.list(r"C:\Temp\tool", vec![old(dir("live", 0)), old(dir("done", 0))]);
+        for name in ["live", "done"] {
+            let at = format!(r"C:\Temp\tool\{name}");
+            t.list(&at, vec![old(dir(".git", 0)), old(file("main.rs", 0, 5))]);
+            t.list(&format!(r"{at}\.git"), vec![old(dir("objects", 0)), aged(file("HEAD", 0, 5), NOW, 30, if name == "live" { 1 } else { 30 })]);
+            t.list(&format!(r"{at}\.git\objects"), vec![old(dir("pack", 0))]);
+            t.list(&format!(r"{at}\.git\objects\pack"), vec![old(file("a.pack", 0, 900))]);
+        }
+        t.finish_at(&[], NOW)
+    }
+
+    #[test]
+    fn an_old_part_of_something_in_use_is_not_an_old_temporary_file() {
+        let i = temp_clones();
+        for part in ["", r"\main.rs", r"\.git", r"\.git\objects", r"\.git\objects\pack", r"\.git\objects\pack\a.pack"] {
+            assert_eq!(v(&i, &format!(r"C:\Temp\tool\live{part}")), review(RuleId::Temp), "live{part}");
+            assert_eq!(v(&i, &format!(r"C:\Temp\tool\done{part}")), safe(RuleId::TempOld), "done{part}");
+        }
+        assert_eq!(v(&i, r"C:\Temp\tool"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\Temp\loose.tmp"), safe(RuleId::TempOld)); // the Temp folder is not one thing
+    }
+
+    #[test]
+    fn an_old_part_of_something_in_use_does_not_turn_safe_when_scanned_alone() {
+        let whole = temp_clones();
+        for (name, expected) in [("live", review(RuleId::Temp)), ("done", safe(RuleId::TempOld))] {
+            let at = format!(r"C:\Temp\tool\{name}\.git\objects");
+            let above = whole.inherited(find(&whole, &at)).unwrap();
+            let mut alone = Tree::inheriting(&at, Classifier::new(vec![]), above);
+            alone.list(&at, vec![aged(dir("pack", 0), NOW, 30, 30)]);
+            alone.list(&format!(r"{at}\pack"), vec![aged(file("a.pack", 0, 900), NOW, 30, 30)]);
+            let i = alone.finish_at(&[], NOW);
+            assert_eq!(v(&i, &at), expected);
+            assert_eq!(v(&i, &format!(r"{at}\pack\a.pack")), expected);
+        }
     }
 
     #[test]

@@ -178,8 +178,8 @@ pub const RULES: &[Rule] = &[
     ),
     review(
         RuleId::Temp,
-        "The Temp folders, and what in them was created or changed in the last seven days.",
-        "Temporary files that were created or changed in the last seven days. A running program or a waiting installer may still need them.",
+        "The Temp folders, and what in them was created or changed in the last seven days, with everything that is part of it.",
+        "Temporary files that were created or changed in the last seven days, or are part of something that was. A running program or a waiting installer may still need them.",
     ),
     review(
         RuleId::Link,

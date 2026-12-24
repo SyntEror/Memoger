@@ -165,6 +165,8 @@ pub struct Inherited {
     rule: RuleId,
     /// The rule the folder was given itself.
     own: RuleId,
+    /// In a Temp folder: it is part of something that is still in use.
+    in_use: bool,
     /// The installed program whose name claimed the folder's owner.
     claimed_by: Option<String>,
     created_ms: i64,
@@ -270,6 +272,8 @@ pub(crate) struct Arena {
     /// A scan of one folder of an earlier scan: the Safe rule that scan gave the folder, on
     /// proof that sat beside it, out of this scan's sight.
     pub(crate) root_rule: Option<RuleId>,
+    /// The scan starts inside something in a Temp folder that an earlier scan found in use.
+    pub(crate) root_in_use: bool,
     /// What cost a folder its Safe verdict, by that folder.
     pub(crate) witnesses: HashMap<u32, Vec<Witness>>,
     pub(crate) shared: Shared,
@@ -402,6 +406,7 @@ impl IndexBuilder {
         // `TempOld` is not taken over: it is judged again from the dates.
         let proven = above.own.verdict() == Verdict::Safe && above.own != RuleId::TempOld;
         builder.arena.root_rule = proven.then_some(above.own);
+        builder.arena.root_in_use = above.in_use;
         builder.arena.outside_links = above.links;
         let ctx = Ctx {
             category: above.category,
@@ -435,6 +440,7 @@ impl IndexBuilder {
                 claims: HashMap::new(),
                 rules: Vec::new(),
                 root_rule: None,
+                root_in_use: false,
                 witnesses: HashMap::new(),
                 shared: Shared::default(),
             },
@@ -1000,6 +1006,7 @@ impl Index {
             in_repo: ctx.in_repo,
             rule: ctx.rule,
             own: RuleId::from_u8(self.arena.rules[id.0 as usize]),
+            in_use: crate::verdict::in_use_around(&self.arena, id.0),
             claimed_by: self.arena.claims.get(&ctx.owner).cloned(),
             created_ms: node.created as i64 * 1000,
             modified_ms: node.modified as i64 * 1000,
