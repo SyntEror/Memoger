@@ -115,6 +115,13 @@ pub fn frees_together(index: &Index, items: &[NodeId], link_count: Option<&(dyn 
     alone + together.sum::<u64>()
 }
 
+/// `frees_together`, asking Windows for real link counts unless the scan is of a whole drive.
+pub fn frees_on_disk(index: &Index, items: &[NodeId]) -> u64 {
+    let ask = |file: &Path| crate::winfs::link_count(file).ok();
+    let whole_drive = index.arena().root_path.parent().is_none();
+    if whole_drive { frees_together(index, items, None) } else { frees_together(index, items, Some(&ask)) }
+}
+
 /// A place the files of a row are also linked from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
