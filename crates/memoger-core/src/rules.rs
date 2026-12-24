@@ -16,6 +16,10 @@ pub enum Verdict {
     Keep,
 }
 
+impl Verdict {
+    pub const ALL: [Verdict; 3] = [Verdict::Safe, Verdict::Review, Verdict::Keep];
+}
+
 /// Which row of the table decided. Stored as one byte per item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]

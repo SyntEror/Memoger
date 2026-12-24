@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::category::Category;
 use crate::index::{Index, Node, NodeId, NodeInfo, NodeKind};
+use crate::rules::Verdict;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -19,6 +20,10 @@ pub enum Scope {
     Files,
     /// One row per group of the files that pass the filter.
     Groups { by: GroupBy },
+    /// The topmost items with this verdict: those whose parent has another verdict, or is the
+    /// scan root, which is never listed itself. The category, owner and text filters apply, to
+    /// the row itself.
+    Roots { verdict: Verdict },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +33,7 @@ pub enum GroupBy {
     Owner,
     FileType,
     AgeBand,
+    Verdict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +45,8 @@ pub enum Sort {
     Accessed,
     Name,
     ItemCount,
+    /// What removing the Safe items in the row would give back.
+    Reclaimable,
 }
 
 /// How long ago a file was last modified.
@@ -83,6 +91,7 @@ pub struct Filter {
     pub modified: Option<(i64, i64)>,
     /// Matches a file's name or the name of any folder above it, ignoring case.
     pub text: Option<String>,
+    pub verdict: Option<Verdict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,7 +111,7 @@ pub struct Query {
 #[serde(tag = "row", rename_all = "camelCase")]
 pub enum Row {
     Item(NodeInfo),
-    /// For category and age-band groups the label is the key: the interface has the words.
+    /// For category, age-band and verdict groups the label is the key: the interface has the words.
     #[serde(rename_all = "camelCase")]
     Group { key: String, label: String, disk_size: u64, count: u64 },
 }
@@ -126,8 +135,9 @@ enum Answer {
 /// costs nothing. Make a new engine for each scan.
 #[derive(Default)]
 pub struct QueryEngine {
-    /// The last query, without its offset and limit, and its whole answer.
-    last: Option<((Scope, Filter, Sort, bool), Answer)>,
+    /// The last query, without its offset and limit but with how often the index had been
+    /// marked, and its whole answer.
+    last: Option<((Scope, Filter, Sort, bool, u32), Answer)>,
 }
 
 impl QueryEngine {
@@ -137,7 +147,7 @@ impl QueryEngine {
 
     /// `now_ms` is today, for the age bands.
     pub fn run(&mut self, index: &Index, q: &Query, now_ms: i64) -> Page {
-        let key = (q.scope.clone(), q.filter.clone(), q.sort, q.descending);
+        let key = (q.scope.clone(), q.filter.clone(), q.sort, q.descending, index.times_marked());
         if self.last.as_ref().map(|(k, _)| k) != Some(&key) {
             let answer = answer(index, q, now_ms / 1000);
             self.last = Some((key, answer));
@@ -191,7 +201,7 @@ fn answer(index: &Index, q: &Query, now_s: i64) -> Answer {
                         Some(c) if node.kind() == NodeKind::Dir => index.category_bytes(id)[c.index()] > 0,
                         Some(c) => node.category() == c,
                     };
-                    in_category && text.as_deref().is_none_or(|t| contains_lower(index.name(id), t))
+                    !node.is_gone() && in_category && text.as_deref().is_none_or(|t| contains_lower(index.name(id), t))
                 })
                 .collect();
             sort_items(index, &mut ids, q.sort, q.descending, &size);
@@ -212,7 +222,33 @@ fn answer(index: &Index, q: &Query, now_s: i64) -> Answer {
             let matcher = Matcher::new(index, &q.filter, text.as_deref(), now_s);
             Answer::Groups(groups(index, *by, &matcher, q.sort, q.descending, now_s))
         }
+        Scope::Roots { verdict } => {
+            let nodes = index.nodes();
+            let owners = owner_matches(index, &q.filter);
+            // The root, item 0, is skipped.
+            let mut ids: Vec<NodeId> = (1..nodes.len() as u32)
+                .into_par_iter()
+                .filter(|&id| {
+                    let node = &nodes[id as usize];
+                    index.verdict(id) == *verdict
+                        && (node.parent == 0 || index.verdict(node.parent) != *verdict)
+                        && !node.is_gone()
+                        && q.filter.category.is_none_or(|c| node.category() == c)
+                        && owners.as_ref().is_none_or(|ok| ok[node.owner as usize])
+                        && text.as_deref().is_none_or(|t| contains_lower(index.name(NodeId(id)), t))
+                })
+                .map(NodeId)
+                .collect();
+            sort_items(index, &mut ids, q.sort, q.descending, &|id: NodeId| nodes[id.0 as usize].disk_size);
+            Answer::Items(ids)
+        }
     }
+}
+
+/// Per owner slot (0 is "no owner"): does it carry the wanted name? `None` when any will do.
+fn owner_matches(index: &Index, filter: &Filter) -> Option<Vec<bool>> {
+    let wanted = filter.owner.as_ref()?;
+    Some(std::iter::once(wanted.is_empty()).chain(index.owners().iter().map(|o| &o.name == wanted)).collect())
 }
 
 /// Decides whether a file passes a filter. Built once per query.
@@ -224,7 +260,6 @@ struct Matcher<'a> {
     text: Option<&'a str>,
     /// Per node: a folder whose name, or the name of a folder above it, matches the text.
     folder_matches: Vec<bool>,
-    /// Per owner slot (0 is "no owner"): does it carry the wanted name?
     owner_matches: Option<Vec<bool>>,
 }
 
@@ -245,10 +280,7 @@ impl<'a> Matcher<'a> {
                 }
             }
         }
-        let owner_matches = filter.owner.as_ref().map(|wanted| {
-            std::iter::once(wanted.is_empty()).chain(index.owners().iter().map(|o| &o.name == wanted)).collect()
-        });
-        Matcher { index, filter, now_s, text, folder_matches, owner_matches }
+        Matcher { index, filter, now_s, text, folder_matches, owner_matches: owner_matches(index, filter) }
     }
 
     fn file(&self, id: u32, node: &Node) -> bool {
@@ -257,6 +289,8 @@ impl<'a> Matcher<'a> {
             range.is_none_or(|(from, to)| (from..=to).contains(&(seconds as i64 * 1000)))
         };
         node.kind() == NodeKind::File
+            && !node.is_gone()
+            && f.verdict.is_none_or(|v| self.index.verdict(id) == v)
             && f.category.is_none_or(|c| node.category() == c)
             && f.min_size.is_none_or(|min| node.disk_size >= min)
             && self.owner_matches.as_ref().is_none_or(|ok| ok[node.owner as usize])
@@ -313,6 +347,7 @@ fn sort_items(index: &Index, ids: &mut Vec<NodeId>, sort: Sort, descending: bool
                 Sort::Modified => node.modified as u64,
                 Sort::Accessed => node.accessed as u64,
                 Sort::ItemCount => index.item_count(id),
+                Sort::Reclaimable => index.reclaimable(id),
                 Sort::Name => {
                     let mut start = [0u8; 8];
                     for (slot, byte) in start.iter_mut().zip(lower(id)) {
@@ -351,6 +386,7 @@ fn groups(index: &Index, by: GroupBy, matcher: &Matcher, sort: Sort, descending:
             GroupBy::Category => node.category().index() as u32,
             GroupBy::Owner => node.owner,
             GroupBy::AgeBand => AgeBand::of(node.modified, now_s) as u32,
+            GroupBy::Verdict => index.verdict(id as u32) as u32,
             GroupBy::FileType => {
                 let ext = extension(index.name(NodeId(id as u32))).to_ascii_lowercase();
                 match extension_slot.get(&ext) {
@@ -378,6 +414,10 @@ fn groups(index: &Index, by: GroupBy, matcher: &Matcher, sort: Sort, descending:
             }
             GroupBy::AgeBand => {
                 let key = wire_name(AgeBand::ALL[slot as usize]);
+                (key.clone(), key)
+            }
+            GroupBy::Verdict => {
+                let key = wire_name(Verdict::ALL[slot as usize]);
                 (key.clone(), key)
             }
             GroupBy::Owner => match slot.checked_sub(1) {
@@ -414,7 +454,8 @@ fn groups(index: &Index, by: GroupBy, matcher: &Matcher, sort: Sort, descending:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{Tree, dir, file, find, sample_index};
+    use crate::fixtures::{Tree, dir, file, find, judged_index, project, ruled, sample_index};
+    use crate::rules::RuleId;
 
     /// 2026-12-23, in Unix milliseconds.
     const NOW: i64 = 1_797_984_000_000;
@@ -623,6 +664,143 @@ mod tests {
         assert_eq!(names(&engine.run(&i, &smallest, NOW)), vec!["package.json"]);
     }
 
+    fn roots(verdict: Verdict) -> Query {
+        query(Scope::Roots { verdict })
+    }
+
+    fn with_verdict(verdict: Verdict) -> Filter {
+        Filter { verdict: Some(verdict), ..Filter::default() }
+    }
+
+    #[test]
+    fn roots_lists_only_the_topmost_safe_items() {
+        let i = judged_index(NOW);
+        let page = run(&i, &roots(Verdict::Safe));
+        assert_eq!(items(&page), vec![("node_modules".to_string(), 100)], "not x or index.js inside it");
+        assert_eq!(page.total, 1);
+        assert_eq!(items(&run(&i, &roots(Verdict::Keep))), vec![("Windows".to_string(), 50)]);
+    }
+
+    #[test]
+    fn roots_never_lists_the_scan_root() {
+        let i = judged_index(NOW);
+        for verdict in Verdict::ALL {
+            for row in run(&i, &roots(verdict)).rows {
+                assert!(matches!(row, Row::Item(info) if info.id != i.root() && info.verdict == verdict));
+            }
+        }
+        // The root carries a verdict too. What is directly in it is the topmost that can be listed.
+        assert_eq!(names(&run(&i, &roots(Verdict::Review))), vec!["media", "code", "j"]);
+
+        // A safe folder scanned alone: its contents are listed, not nothing.
+        let mut t = Tree::new(r"C:\store", vec![ruled(r"C:\store", RuleId::PackageCache)]);
+        t.list(r"C:\store", vec![dir("a", 0), file("b", 0, 5)]).list(r"C:\store\a", vec![file("c", 0, 7)]);
+        assert_eq!(names(&run(&t.finish(&[]), &roots(Verdict::Safe))), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn roots_respects_category_owner_and_text() {
+        let i = judged_index(NOW);
+        let with = |filter: Filter| run(&i, &Query { filter, ..roots(Verdict::Safe) }).total;
+        let text = |t: &str| Filter { text: Some(t.into()), ..Filter::default() };
+        assert_eq!(with(text("nope")), 0);
+        assert_eq!(with(text("NODE_")), 1);
+        assert_eq!(with(text("code")), 0, "the row's own name, not a folder above it");
+        assert_eq!(with(Filter { owner: Some("app".into()), ..Filter::default() }), 1);
+        assert_eq!(with(Filter { owner: Some("web".into()), ..Filter::default() }), 0);
+        assert_eq!(with(Filter { category: Some(Category::Development), ..Filter::default() }), 1);
+        assert_eq!(with(Filter { category: Some(Category::Videos), ..Filter::default() }), 0);
+    }
+
+    #[test]
+    fn files_filter_by_verdict() {
+        let i = judged_index(NOW);
+        let with = |verdict| names(&run(&i, &Query { filter: with_verdict(verdict), ..query(Scope::Files) }));
+        assert_eq!(with(Verdict::Safe), vec!["index.js"]);
+        assert_eq!(with(Verdict::Keep), vec!["notepad.exe"]);
+        assert_eq!(with(Verdict::Review), vec!["clip.mp4", "main.ts", "package.json", "pnpm-lock.yaml"]);
+        // Groups honour it as well; a folder's own list does not.
+        let page = run(&i, &Query { filter: with_verdict(Verdict::Safe), ..query(Scope::Groups { by: GroupBy::Category }) });
+        assert_eq!(groups(&page), vec![("development".to_string(), 100, 1)]);
+        let root = Scope::Children { parent: i.root() };
+        assert_eq!(run(&i, &Query { filter: with_verdict(Verdict::Safe), ..query(root) }).total, 4);
+    }
+
+    #[test]
+    fn groups_by_verdict_sum_to_the_total() {
+        let i = judged_index(NOW);
+        let page = run(&i, &query(Scope::Groups { by: GroupBy::Verdict }));
+        assert_eq!(
+            groups(&page),
+            vec![("keep".to_string(), 50, 1), ("review".to_string(), 512, 4), ("safe".to_string(), 100, 1)]
+        );
+        assert_eq!(groups(&page).iter().map(|g| g.1).sum::<u64>(), i.totals().disk_bytes);
+        assert!(matches!(&page.rows[0], Row::Group { key, label, .. } if key == "review" && label == "review"));
+    }
+
+    #[test]
+    fn sorts_by_what_is_safe_to_free() {
+        let i = judged_index(NOW);
+        let q = Query { sort: Sort::Reclaimable, ..query(Scope::Children { parent: i.root() }) };
+        assert_eq!(names(&run(&i, &q)), vec!["code", "Windows", "media", "j"], "then scan order");
+        let q = Query { sort: Sort::Reclaimable, ..query(Scope::Files) };
+        assert_eq!(names(&run(&i, &q))[0], "index.js");
+    }
+
+    /// Two projects, so one can go and the other stay.
+    fn two_projects() -> Index {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("one", 0), dir("two", 0)]);
+        project(&mut t, r"C:\one");
+        project(&mut t, r"C:\two");
+        t.finish(&[])
+    }
+
+    #[test]
+    fn gone_items_are_left_out_of_every_scope() {
+        let mut i = two_projects();
+        let (one, node_modules) = (find(&i, r"C:\one"), find(&i, r"C:\one\node_modules"));
+        let totals = |i: &Index| {
+            [
+                roots(Verdict::Safe),
+                query(Scope::Children { parent: one }),
+                query(Scope::Files),
+                Query { filter: with_verdict(Verdict::Safe), ..query(Scope::Files) },
+            ]
+            .map(|q| run(i, &q).total)
+        };
+        assert_eq!(totals(&i), [2, 3, 6, 2]);
+        assert!(!i.info(node_modules).unwrap().gone);
+
+        i.mark_gone(node_modules);
+        assert_eq!(totals(&i), [1, 2, 5, 1]);
+        assert!(i.info(node_modules).unwrap().gone);
+        assert!(i.info(find(&i, r"C:\one\node_modules\x\index.js")).unwrap().gone, "and everything in it");
+        assert!(!i.info(one).unwrap().gone);
+        let page = run(&i, &query(Scope::Groups { by: GroupBy::Owner }));
+        assert_eq!(groups(&page), vec![("one".to_string(), 2, 2), ("two".to_string(), 102, 3)]);
+        // Inside it there is nothing left to list.
+        assert_eq!(run(&i, &query(Scope::Children { parent: node_modules })).total, 0);
+
+        i.mark_back(node_modules);
+        assert_eq!(totals(&i), [2, 3, 6, 2]);
+        assert!(!i.info(find(&i, r"C:\one\node_modules\x\index.js")).unwrap().gone);
+        i.mark_gone(NodeId(9_999)); // an id of another scan changes nothing
+        assert_eq!(totals(&i), [2, 3, 6, 2]);
+    }
+
+    #[test]
+    fn an_answer_from_before_a_move_is_not_given_again() {
+        let mut i = two_projects();
+        let node_modules = find(&i, r"C:\one\node_modules");
+        let (mut engine, q) = (QueryEngine::new(), roots(Verdict::Safe));
+        assert_eq!(engine.run(&i, &q, NOW).total, 2);
+        i.mark_gone(node_modules);
+        assert_eq!(engine.run(&i, &q, NOW).total, 1);
+        i.mark_back(node_modules);
+        assert_eq!(engine.run(&i, &q, NOW).total, 2);
+    }
+
     #[test]
     fn unknown_folder_gives_an_empty_page() {
         let i = sample_index(NOW);
@@ -645,6 +823,12 @@ mod tests {
         assert_eq!(q.scope, Scope::Groups { by: GroupBy::FileType });
         assert_eq!(q.filter.modified, Some((1, 2)));
         assert_eq!(q.filter.age_band, Some(AgeBand::OneToThreeYears));
+        let q: Query = serde_json::from_str(
+            r#"{"scope":{"kind":"roots","verdict":"safe"},"filter":{"verdict":"keep"},"sort":"reclaimable","descending":true,"offset":0,"limit":1}"#,
+        )
+        .unwrap();
+        assert_eq!((q.scope, q.sort), (Scope::Roots { verdict: Verdict::Safe }, Sort::Reclaimable));
+        assert_eq!(q.filter.verdict, Some(Verdict::Keep));
 
         let i = sample_index(NOW);
         let item = serde_json::to_value(&run(&i, &query(Scope::Files)).rows[0]).unwrap();

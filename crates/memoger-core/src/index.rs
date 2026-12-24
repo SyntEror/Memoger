@@ -60,6 +60,8 @@ pub struct NodeInfo {
     pub frees: u64,
     /// What removing every Safe item inside this row would give back. For a Safe row, its frees.
     pub reclaimable: u64,
+    /// Moved to the holding area since the scan.
+    pub gone: bool,
 }
 
 /// One thing that cost a folder its Safe verdict.
@@ -94,6 +96,8 @@ const EXACT_NAME: u8 = 0b1000;
 const UNREADABLE: u8 = 0b1_0000;
 /// A folder holding a CACHEDIR.TAG file with the standard signature.
 const CACHE_TAGGED: u8 = 0b10_0000;
+/// Moved to the holding area since the scan.
+const GONE: u8 = 0b100_0000;
 
 /// One item. Kept at 48 bytes: a scan holds millions.
 #[derive(Clone)]
@@ -126,6 +130,10 @@ impl Node {
 
     pub(crate) fn category(&self) -> Category {
         Category::ALL[self.category as usize]
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.flags & GONE != 0
     }
 
     /// The file has other names in this scan.
@@ -298,10 +306,6 @@ impl Arena {
             NodeKind::File if !node.is_shared() => node.disk_size,
             _ => 0,
         }
-    }
-
-    fn is_safe(&self, id: u32) -> bool {
-        RuleId::from_u8(self.rules[id as usize]).verdict() == Verdict::Safe
     }
 
     fn link_target(&self, id: u32) -> Option<&str> {
@@ -741,7 +745,7 @@ impl IndexBuilder {
                 .map(|c| (self.arena.name(c.0).to_owned(), self.arena.nodes[c.0 as usize].disk_size))
                 .collect(),
         };
-        Index { arena: self.arena, totals }
+        Index { arena: self.arena, totals, times_marked: 0 }
     }
 
     /// What `path` (a folder named `name`, inside a folder with `parent`) passes down.
@@ -852,10 +856,13 @@ impl IndexBuilder {
     }
 }
 
-/// A finished scan. Read-only.
+/// A finished scan. Only the marks on items that were moved away since can change: every
+/// size and total stays as the scan found it.
 pub struct Index {
     arena: Arena,
     totals: Totals,
+    /// How often the marks have changed.
+    times_marked: u32,
 }
 
 impl Index {
@@ -886,14 +893,34 @@ impl Index {
             shared: node.flags & SHARED != 0,
             unreadable: node.flags & UNREADABLE != 0,
             link_target: self.arena.link_target(id.0).map(str::to_owned),
-            verdict: RuleId::from_u8(self.arena.rules[id.0 as usize]).verdict(),
+            verdict: self.verdict(id.0),
             frees: self.arena.frees(id.0),
-            reclaimable: match node.dir {
-                NONE if self.arena.is_safe(id.0) => self.arena.frees(id.0),
-                NONE => 0,
-                dir => self.arena.dirs[dir as usize].reclaimable,
-            },
+            reclaimable: self.reclaimable(id),
+            gone: node.is_gone(),
         })
+    }
+
+    /// The item was moved to the holding area, and everything in it: queries leave it out.
+    pub fn mark_gone(&mut self, id: NodeId) {
+        self.mark(id, true);
+    }
+
+    /// The item was put back.
+    pub fn mark_back(&mut self, id: NodeId) {
+        self.mark(id, false);
+    }
+
+    fn mark(&mut self, id: NodeId, gone: bool) {
+        if id.0 as usize >= self.arena.nodes.len() {
+            return;
+        }
+        let mut walk = vec![id];
+        while let Some(at) = walk.pop() {
+            let flags = &mut self.arena.nodes[at.0 as usize].flags;
+            *flags = if gone { *flags | GONE } else { *flags & !GONE };
+            walk.extend_from_slice(self.arena.children(at.0));
+        }
+        self.times_marked += 1;
     }
 
     /// Every other name of the same file in this scan. Empty when the file is not shared.
@@ -1035,6 +1062,22 @@ impl Index {
     /// Every owner in this scan. `Node::owner` is 1 + an index into this.
     pub(crate) fn owners(&self) -> &[Owner] {
         &self.arena.owners
+    }
+
+    pub(crate) fn times_marked(&self) -> u32 {
+        self.times_marked
+    }
+
+    pub(crate) fn verdict(&self, id: u32) -> Verdict {
+        RuleId::from_u8(self.arena.rules[id as usize]).verdict()
+    }
+
+    pub(crate) fn reclaimable(&self, id: NodeId) -> u64 {
+        match self.arena.nodes[id.0 as usize].dir {
+            NONE if self.verdict(id.0) == Verdict::Safe => self.arena.frees(id.0),
+            NONE => 0,
+            dir => self.arena.dirs[dir as usize].reclaimable,
+        }
     }
 
     /// Files inside a folder at any depth; 1 for a file or link.
