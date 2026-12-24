@@ -2,8 +2,9 @@
 //!
 //! This is the only file in the crate with `unsafe`. It opens the directory once and takes
 //! size on disk, dates and the file id of every entry from the listing itself, so files are
-//! not opened (which also keeps OneDrive from downloading anything). The one exception is
-//! [`packed_size`], which asks Windows for the size of a file the listing reports as empty.
+//! not opened (which also keeps OneDrive from downloading anything). The exceptions are
+//! [`packed_size`], which asks Windows for the size of a file the listing reports as empty,
+//! and [`link_count`], which opens a file for its attributes only. Neither reads contents.
 
 use std::ffi::OsString;
 use std::io;
@@ -12,10 +13,11 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, HANDLE, NO_ERROR};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetCompressedFileSizeW, GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, OPEN_EXISTING,
 };
 use windows::core::PCWSTR;
 
@@ -159,6 +161,29 @@ fn packed_size(file: &Path) -> Option<u64> {
         return None;
     }
     Some((u64::from(high) << 32) | u64::from(low))
+}
+
+/// How many names the file has on its volume. Opens the file for attributes only: nothing
+/// is read, a link is not followed, and a cloud-only file is not downloaded.
+pub fn link_count(file: &Path) -> io::Result<u32> {
+    let wide = verbatim(file)?;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }?;
+    let handle = Owned(handle);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and `info` is valid for the call.
+    unsafe { GetFileInformationByHandle(handle.0, &mut info) }?;
+    Ok(info.nNumberOfLinks)
 }
 
 struct Owned(HANDLE);

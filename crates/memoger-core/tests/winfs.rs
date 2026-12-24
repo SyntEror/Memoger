@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use memoger_core::winfs::{is_name_surrogate, read_dir_raw};
+use memoger_core::winfs::{is_name_surrogate, link_count, read_dir_raw};
 
 #[test]
 fn lists_sizes_ids_and_kinds() {
@@ -83,4 +83,16 @@ fn an_empty_sparse_file_still_counts_nothing() {
     let e = by_name(read_dir_raw(t.path()).unwrap());
     assert_eq!(e["sparse.bin"].logical_size, 8 * 1024 * 1024);
     assert_eq!(e["sparse.bin"].disk_size, 0);
+}
+
+#[test]
+fn link_count_is_the_number_of_names_a_file_has() {
+    let t = tmp();
+    let file = t.path().join("a.bin");
+    write(&file, 10);
+    assert_eq!(link_count(&file).unwrap(), 1);
+    std::fs::hard_link(&file, t.path().join("b.bin")).unwrap();
+    assert_eq!(link_count(&file).unwrap(), 2);
+    assert_eq!(link_count(&t.path().join("b.bin")).unwrap(), 2);
+    assert!(link_count(&t.path().join("missing.bin")).is_err());
 }

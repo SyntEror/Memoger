@@ -56,6 +56,10 @@ pub struct NodeInfo {
     pub link_target: Option<String>,
     /// What Memoger says about removing it. `Index::rule` names the rule behind it.
     pub verdict: Verdict,
+    /// What removing this row alone gives back: the bytes whose every hard link is inside it.
+    pub frees: u64,
+    /// What removing every Safe item inside this row would give back. For a Safe row, its frees.
+    pub reclaimable: u64,
 }
 
 /// One thing that cost a folder its Safe verdict.
@@ -124,6 +128,11 @@ impl Node {
         Category::ALL[self.category as usize]
     }
 
+    /// The file has other names in this scan.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.flags & SHARED != 0
+    }
+
     pub(crate) fn is_unreadable(&self) -> bool {
         self.flags & UNREADABLE != 0
     }
@@ -185,7 +194,43 @@ pub(crate) struct Dir {
     /// Filled in by `finish`.
     category_bytes: [u64; Category::COUNT],
     item_count: u64,
+    /// Filled in by `frees::sum_up`: see `NodeInfo::frees` and `NodeInfo::reclaimable`.
+    pub(crate) frees: u64,
+    pub(crate) reclaimable: u64,
     pub(crate) ctx: Ctx,
+}
+
+/// The names of every file that has more than one in this scan.
+#[derive(Default)]
+pub(crate) struct Shared {
+    /// Every name, one file after another, each file's names in id order.
+    names: Vec<u32>,
+    /// Per file: where its names start in `names`, and the lowest folder that holds them all.
+    files: Vec<(u32, u32)>,
+    /// (a name, its file), in name order.
+    by_name: Vec<(u32, u32)>,
+}
+
+impl Shared {
+    /// How many files have more than one name.
+    pub(crate) fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn names(&self, file: usize) -> &[u32] {
+        let end = self.files.get(file + 1).map_or(self.names.len(), |next| next.0 as usize);
+        &self.names[self.files[file].0 as usize..end]
+    }
+
+    pub(crate) fn lowest_folder(&self, file: usize) -> u32 {
+        self.files[file].1
+    }
+
+    /// Which shared file a name belongs to.
+    pub(crate) fn file_of(&self, name: u32) -> Option<usize> {
+        let at = self.by_name.binary_search_by_key(&name, |(name, _)| *name).ok()?;
+        Some(self.by_name[at].1 as usize)
+    }
 }
 
 pub(crate) struct Arena {
@@ -216,6 +261,7 @@ pub(crate) struct Arena {
     pub(crate) root_rule: Option<RuleId>,
     /// What cost a folder its Safe verdict, by that folder.
     pub(crate) witnesses: HashMap<u32, Vec<Witness>>,
+    pub(crate) shared: Shared,
 }
 
 impl Arena {
@@ -241,6 +287,21 @@ impl Arena {
             }
         }
         path
+    }
+
+    /// What removing this item alone gives back.
+    pub(crate) fn frees(&self, id: u32) -> u64 {
+        let node = &self.nodes[id as usize];
+        match node.kind() {
+            NodeKind::Dir => self.dirs[node.dir as usize].frees,
+            // Its other names keep a shared file on the disk.
+            NodeKind::File if !node.is_shared() => node.disk_size,
+            _ => 0,
+        }
+    }
+
+    fn is_safe(&self, id: u32) -> bool {
+        RuleId::from_u8(self.rules[id as usize]).verdict() == Verdict::Safe
     }
 
     fn link_target(&self, id: u32) -> Option<&str> {
@@ -368,6 +429,7 @@ impl IndexBuilder {
                 rules: Vec::new(),
                 root_rule: None,
                 witnesses: HashMap::new(),
+                shared: Shared::default(),
             },
             classifier,
             owner_ids: HashMap::new(),
@@ -569,6 +631,27 @@ impl IndexBuilder {
                 node.disk_size = if n == winner { bytes } else { 0 };
             }
         }
+        // The names stay: what removing a row frees depends on where the other names are.
+        let mut files: Vec<Vec<u32>> = groups.into_values().collect();
+        files.iter_mut().for_each(|names| names.sort_unstable());
+        files.sort_unstable_by_key(|names| names[0]);
+        let shared = &mut self.arena.shared;
+        for (file, names) in files.iter().enumerate() {
+            // A parent's id is lower than its children's, so of two items the one with the
+            // higher id steps up until they meet.
+            let mut folder = names[0];
+            for &name in names {
+                let mut other = name;
+                while folder != other {
+                    let higher = if folder > other { &mut folder } else { &mut other };
+                    *higher = self.arena.nodes[*higher as usize].parent;
+                }
+            }
+            shared.files.push((shared.names.len() as u32, folder));
+            shared.by_name.extend(names.iter().map(|&name| (name, file as u32)));
+            shared.names.extend(names);
+        }
+        shared.by_name.sort_unstable();
 
         // Two projects can have the same folder name, and a project can be named like a
         // program. Each such project says which folder it sits in, so no two owners are one.
@@ -644,6 +727,7 @@ impl IndexBuilder {
         }
 
         crate::verdict::judge(&mut self.arena, (now_ms / 1000).clamp(0, u32::MAX as i64) as u32);
+        crate::frees::sum_up(&mut self.arena);
 
         let totals = Totals {
             files: self.files,
@@ -763,7 +847,8 @@ impl IndexBuilder {
 
     fn push_dir(&mut self, node: u32, ctx: Ctx) {
         self.arena.nodes[node as usize].dir = self.arena.dirs.len() as u32;
-        self.arena.dirs.push(Dir { children: Vec::new(), category_bytes: [0; Category::COUNT], item_count: 0, ctx });
+        let (children, category_bytes) = (Vec::new(), [0; Category::COUNT]);
+        self.arena.dirs.push(Dir { children, category_bytes, item_count: 0, frees: 0, reclaimable: 0, ctx });
     }
 }
 
@@ -802,7 +887,19 @@ impl Index {
             unreadable: node.flags & UNREADABLE != 0,
             link_target: self.arena.link_target(id.0).map(str::to_owned),
             verdict: RuleId::from_u8(self.arena.rules[id.0 as usize]).verdict(),
+            frees: self.arena.frees(id.0),
+            reclaimable: match node.dir {
+                NONE if self.arena.is_safe(id.0) => self.arena.frees(id.0),
+                NONE => 0,
+                dir => self.arena.dirs[dir as usize].reclaimable,
+            },
         })
+    }
+
+    /// Every other name of the same file in this scan. Empty when the file is not shared.
+    pub fn other_names(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(file) = self.arena.shared.file_of(id.0) else { return Vec::new() };
+        self.arena.shared.names(file).iter().filter(|&&name| name != id.0).map(|&name| NodeId(name)).collect()
     }
 
     /// The rule that decided this item's verdict.
@@ -922,6 +1019,10 @@ impl Index {
     }
 
     // What the query engine reads directly, without building a `NodeInfo` per item.
+
+    pub(crate) fn arena(&self) -> &Arena {
+        &self.arena
+    }
 
     pub(crate) fn nodes(&self) -> &[Node] {
         &self.arena.nodes

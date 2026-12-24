@@ -142,3 +142,23 @@ fn a_valid_cache_tag_is_read_and_a_wrong_one_is_not() {
     assert_eq!(i.rule(child("c2")), Some(RuleId::Default));
     assert_eq!(i.info(child("c2")).unwrap().verdict, Verdict::Review);
 }
+
+#[test]
+fn a_hard_link_outside_a_scanned_folder_is_found_by_asking_windows() {
+    use memoger_core::frees::frees_together;
+    use memoger_core::winfs::link_count;
+    let t = tmp();
+    write(&t.path().join("a/f"), 8_192);
+    write(&t.path().join("a/alone"), 4_096);
+    std::fs::create_dir_all(t.path().join("b")).unwrap();
+    std::fs::hard_link(t.path().join("a/f"), t.path().join("b/f")).unwrap();
+    // Only `a` is scanned, so the scan sees one name of `f`.
+    let i = scan(&t.path().join("a"), none(), &[], &ScanOptions::default(), &running(), &mut quiet()).unwrap();
+    let size = |name: &str| {
+        let id = *i.children(i.root()).iter().find(|c| i.info(**c).unwrap().name == name).unwrap();
+        i.info(id).unwrap().disk_size
+    };
+    assert!(size("f") >= 8_192 && size("alone") >= 4_096);
+    assert_eq!(frees_together(&i, &[i.root()], None), size("f") + size("alone"));
+    assert_eq!(frees_together(&i, &[i.root()], Some(&|path| link_count(path).ok())), size("alone"));
+}

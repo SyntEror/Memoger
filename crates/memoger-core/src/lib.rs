@@ -12,3 +12,4 @@ pub mod index;
 pub mod scan;
 pub mod volume;
 pub mod query;
+pub mod frees;
