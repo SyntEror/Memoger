@@ -1,13 +1,17 @@
-//! The seven things the interface can ask for. Each forwards to `ops`.
+//! The thirteen things the interface can ask for. Each forwards to `ops`.
 
 use std::sync::Arc;
 
 use memoger_core::query::{Page, Query};
+use memoger_core::rules::Place;
 use memoger_core::volume::Drive;
 use tauri::State;
 use tauri::ipc::Channel;
 
-use crate::dto::{AppError, ItemDetail, ItemRef, ScanProgress, ScanRoot, Summary};
+use crate::dto::{
+    AppError, EmptyResult, HeldList, HeldRef, ItemDetail, ItemRef, RemovalResult, RemovalReview, RestoreResult, ScanProgress,
+    ScanRoot, Summary,
+};
 use crate::ops;
 use crate::state::AppState;
 
@@ -55,4 +59,46 @@ pub fn get_item(state: App<'_>, item: ItemRef) -> Result<ItemDetail, AppError> {
 pub fn open_in_explorer(state: App<'_>, item: ItemRef) -> Result<(), AppError> {
     let path = ops::resolve_path(&state, item)?;
     tauri_plugin_opener::reveal_item_in_dir(path).map_err(|error| AppError::Io { message: error.to_string() })
+}
+
+#[tauri::command(async)]
+pub fn review_removal(state: App<'_>, scan: u32, nodes: Vec<u32>) -> Result<RemovalReview, AppError> {
+    ops::review_removal(&state, scan, nodes)
+}
+
+#[tauri::command]
+pub async fn remove_items(
+    state: App<'_>,
+    scan: u32,
+    nodes: Vec<u32>,
+    on_done: Channel<RemovalResult>,
+) -> Result<Vec<RemovalResult>, AppError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ops::remove_items(&state, scan, nodes, &mut |result| {
+            let _ = on_done.send(result);
+        })
+    })
+    .await
+    .map_err(|error| AppError::Io { message: error.to_string() })?
+}
+
+#[tauri::command(async)]
+pub fn list_held(state: App<'_>) -> HeldList {
+    ops::list_held(&state)
+}
+
+#[tauri::command(async)]
+pub fn restore_items(state: App<'_>, items: Vec<HeldRef>) -> Vec<RestoreResult> {
+    ops::restore_items(&state, items)
+}
+
+#[tauri::command(async)]
+pub fn empty_holding(state: App<'_>, items: Vec<HeldRef>) -> Vec<EmptyResult> {
+    ops::empty_holding(&state, items)
+}
+
+#[tauri::command(async)]
+pub fn open_place(place: Place) -> Result<(), AppError> {
+    tauri_plugin_opener::open_url(ops::place_target(place), None::<&str>).map_err(|error| AppError::Io { message: error.to_string() })
 }

@@ -5,14 +5,20 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memoger_core::detect::{classifier, shared_stores};
-use memoger_core::index::{NodeId, NodeKind};
+use memoger_core::explain::explain;
+use memoger_core::frees::frees_on_disk;
+use memoger_core::holding::{HoldError, Holding};
+use memoger_core::index::{Index, NodeId, NodeKind};
 use memoger_core::query::{Page, Query};
+use memoger_core::remove::{Outcome, remove};
+use memoger_core::rules::{Place, Verdict};
 use memoger_core::scan::{ScanError, ScanOptions, scan};
 use memoger_core::volume::{Drive, fixed_ntfs_drives, reconcile};
-use memoger_core::zone::Env;
 
-use crate::dto::{AppError, ItemDetail, ItemRef, ScanProgress, ScanRoot, Summary};
+use crate::dto::{
+    AppError, EmptyResult, HeldEntry, HeldList, HeldRef, ItemDetail, ItemRef, RemovalLine, RemovalResult, RemovalReview,
+    RestoreResult, ScanProgress, ScanRoot, Summary,
+};
 use crate::state::{AppState, Loaded};
 
 pub fn list_drives() -> Vec<Drive> {
@@ -28,7 +34,11 @@ fn current(loaded: &mut Option<Loaded>, scan: u32) -> Result<&mut Loaded, AppErr
     }
 }
 
-/// Clears the "a scan is running" mark however the scan ends.
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
+}
+
+/// Clears the "a scan is running" mark however the scan, or the removal, ends.
 struct Running<'a>(&'a AtomicBool);
 
 impl Drop for Running<'_> {
@@ -74,11 +84,11 @@ pub fn start_scan(
     // one is let go before the drive is read again. First make sure the new one can start.
     std::fs::read_dir(&path).map_err(|error| AppError::Io { message: error.to_string() })?;
     *state.lock() = None;
-    let env = Env::from_process();
+    let (classifier, shared_stores) = state.locations();
     let index = scan(
         &path,
-        classifier(&env),
-        &shared_stores(&env),
+        classifier,
+        &shared_stores,
         &ScanOptions { above, ..ScanOptions::default() },
         &state.cancel,
         &mut |totals, current| {
@@ -115,26 +125,188 @@ pub fn get_summary(state: &AppState) -> Result<Summary, AppError> {
         drive_total: loaded.drive_total,
         drive_free: loaded.drive_free,
         last_access_recorded: loaded.last_access_recorded,
+        stale: loaded.stale,
+        elevated: state.elevated,
     })
 }
 
 pub fn query_rows(state: &AppState, scan: u32, query: Query) -> Result<Page, AppError> {
     let mut guard = state.lock();
     let loaded = current(&mut guard, scan)?;
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    Ok(loaded.engine.run(&loaded.index, &query, now_ms))
+    Ok(loaded.engine.run(&loaded.index, &query, now_ms()))
 }
 
 pub fn get_item(state: &AppState, item: ItemRef) -> Result<ItemDetail, AppError> {
     let mut guard = state.lock();
     let loaded = current(&mut guard, item.scan)?;
-    let info = loaded.index.info(NodeId(item.node)).ok_or(AppError::NotFound)?;
-    let path = loaded.index.path(info.id).ok_or(AppError::NotFound)?;
-    Ok(ItemDetail {
-        category_bytes: loaded.index.category_bytes(info.id),
-        path: path.to_string_lossy().into_owned(),
-        info,
-    })
+    let RemovalLine { info, path, explanation } = line(&loaded.index, NodeId(item.node))?;
+    Ok(ItemDetail { category_bytes: loaded.index.category_bytes(info.id), path, info, explanation })
+}
+
+fn line(index: &Index, id: NodeId) -> Result<RemovalLine, AppError> {
+    let (Some(info), Some(path), Some(explanation)) = (index.info(id), index.path(id), explain(index, id)) else {
+        return Err(AppError::NotFound);
+    };
+    Ok(RemovalLine { info, path: path.to_string_lossy().into_owned(), explanation })
+}
+
+/// Sorts the removal list into what would move and what would not. Changes nothing.
+pub fn review_removal(state: &AppState, scan: u32, nodes: Vec<u32>) -> Result<RemovalReview, AppError> {
+    let mut guard = state.lock();
+    let loaded = current(&mut guard, scan)?;
+    let index = &loaded.index;
+    let holding = state.drive_of(&loaded.root).and_then(|drive| state.holding_on(drive)).ok_or(AppError::NotFound)?;
+    // A folder's id is lower than that of anything inside it, so it comes first.
+    let mut ids: Vec<NodeId> = nodes.into_iter().map(NodeId).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let (mut safe, mut review, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    let mut going: Vec<NodeId> = Vec::new();
+    for id in ids {
+        let mut line = line(index, id)?;
+        let mut above = line.info.parent;
+        while let Some(at) = above.filter(|at| !going.contains(at)) {
+            above = index.info(at).and_then(|info| info.parent);
+        }
+        if let Some(outer) = above.and_then(|at| index.info(at)) {
+            line.explanation.cannot_remove = Some(format!("Already included with {}.", outer.name));
+        }
+        if line.explanation.cannot_remove.is_some() {
+            refused.push(line);
+            continue;
+        }
+        going.push(id);
+        if line.info.verdict == Verdict::Safe { safe.push(line) } else { review.push(line) }
+    }
+    let frees = frees_on_disk(index, &going);
+    Ok(RemovalReview { safe, review, refused, frees, holding: holding.folder().to_string_lossy().into_owned() })
+}
+
+/// Moves the items into the holding area of their drive, each one read again first. The scan
+/// is locked meanwhile, so the lists wait.
+pub fn remove_items(
+    state: &AppState,
+    scan: u32,
+    nodes: Vec<u32>,
+    on_done: &mut dyn FnMut(RemovalResult),
+) -> Result<Vec<RemovalResult>, AppError> {
+    if state.elevated {
+        return Err(AppError::Elevated);
+    }
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err(AppError::ScanRunning);
+    }
+    let _running = Running(&state.scanning);
+    let _holding = state.lock_holding();
+    let mut guard = state.lock();
+    let loaded = current(&mut guard, scan)?;
+    let items: Vec<NodeId> = nodes.into_iter().map(NodeId).collect();
+    if items.iter().any(|&id| loaded.index.info(id).is_none()) {
+        return Err(AppError::NotFound);
+    }
+    // Everything in a scan is on the drive the scan is on.
+    let drive = state.drive_of(&loaded.root).ok_or(AppError::NotFound)?;
+    let folder = state.holding_on(drive).ok_or(AppError::NotFound)?.folder().to_path_buf();
+    // Looked up afresh: a program installed since the scan is known now.
+    let (classifier, _) = state.locations();
+    let result = |id: NodeId, outcome: &Outcome| match outcome.clone() {
+        Outcome::Moved { held } => RemovalResult::Moved { node: id.0, held: HeldRef { drive, id: held } },
+        Outcome::Skipped { why } => RemovalResult::Skipped { node: id.0, why },
+        Outcome::Refused { why } => RemovalResult::Refused { node: id.0, why },
+    };
+    let holding_for = |_: &std::path::Path| Holding::at(folder.clone());
+    let done = remove(&mut loaded.index, &items, &classifier, &holding_for, now_ms(), &mut |id, outcome| {
+        on_done(result(id, outcome))
+    });
+    for (id, outcome) in &done {
+        if let Outcome::Moved { held } = outcome {
+            loaded.stale = true;
+            loaded.moved.insert(HeldRef { drive, id: *held }, *id);
+        }
+    }
+    Ok(done.iter().map(|(id, outcome)| result(*id, outcome)).collect())
+}
+
+/// Everything held, on every drive. Creates nothing.
+pub fn list_held(state: &AppState) -> HeldList {
+    let _holding = state.lock_holding();
+    let mut list = HeldList::default();
+    for drive in state.holding_drives() {
+        let Some(holding) = state.holding_on(drive) else { continue };
+        match holding.open(now_ms()) {
+            Ok((items, settled)) => {
+                list.items.extend(items.into_iter().map(|item| HeldEntry { at: HeldRef { drive, id: item.id }, item }));
+                list.settled.extend(settled);
+            }
+            Err(why) => list.unusable.push(format!("{}: {why}", holding.folder().display())),
+        }
+    }
+    list.size = list.items.iter().map(|held| held.item.size).sum();
+    list.frees = list.items.iter().map(|held| held.item.frees).sum();
+    list
+}
+
+/// Puts items back where they came from. Never overwrites.
+pub fn restore_items(state: &AppState, items: Vec<HeldRef>) -> Vec<RestoreResult> {
+    let _holding = state.lock_holding();
+    let restore = |at: HeldRef| match on_drive(state, at).and_then(|holding| holding.restore(at.id, now_ms())) {
+        Ok(path) => {
+            if let Some(loaded) = state.lock().as_mut() {
+                loaded.stale = true;
+                if let Some(node) = loaded.moved.remove(&at) {
+                    loaded.index.mark_back(node);
+                }
+            }
+            RestoreResult::Restored { at, path: path.to_string_lossy().into_owned() }
+        }
+        Err(error) => RestoreResult::Blocked {
+            at,
+            why: match error {
+                HoldError::Exists => "Something is there now, so it was not put back. \
+                    Move or rename what is there, then try again."
+                    .into(),
+                HoldError::Gone => "It is no longer in the holding area.".into(),
+                other => other.to_string(),
+            },
+        },
+    };
+    items.into_iter().map(restore).collect()
+}
+
+/// Deletes exactly these held items for good.
+pub fn empty_holding(state: &AppState, items: Vec<HeldRef>) -> Vec<EmptyResult> {
+    let _holding = state.lock_holding();
+    let empty = |at: HeldRef| match on_drive(state, at).and_then(|holding| holding.empty(at.id, now_ms())) {
+        Ok(()) => {
+            if let Some(loaded) = state.lock().as_mut() {
+                loaded.stale = true;
+            }
+            EmptyResult::Emptied { at }
+        }
+        Err(error) => EmptyResult::Failed {
+            at,
+            why: match error {
+                HoldError::InUse(_) => "Windows would not delete all of it: a program is using something inside it. \
+                    Memoger finishes the job the next time it opens the holding area."
+                    .into(),
+                other => other.to_string(),
+            },
+        },
+    };
+    items.into_iter().map(empty).collect()
+}
+
+fn on_drive(state: &AppState, at: HeldRef) -> Result<Holding, HoldError> {
+    state.holding_on(at.drive).ok_or(HoldError::UnknownId)
+}
+
+/// Where Windows itself removes a kept thing properly.
+pub fn place_target(place: Place) -> &'static str {
+    match place {
+        Place::InstalledApps => "ms-settings:appsfeatures",
+        Place::Storage => "ms-settings:storagesense",
+        Place::RecycleBin => "shell:RecycleBinFolder",
+    }
 }
 
 /// The exact path of an item, as the scan read it. The only way a path leaves a scan.
@@ -147,8 +319,9 @@ pub fn resolve_path(state: &AppState, item: ItemRef) -> Result<PathBuf, AppError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memoger_core::fixtures::{find, sample_index};
+    use memoger_core::fixtures::{find, judged_index, sample_index};
     use memoger_core::query::{Filter, Scope, Sort};
+    use memoger_core::rules::Verdict;
     use memoger_core::scan::{ScanOptions, scan};
     use memoger_core::zone::Classifier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -384,5 +557,253 @@ mod tests {
         assert!(matches!(root, ScanRoot::Drive { letter: 'C' }));
         let root: ScanRoot = serde_json::from_str(r#"{"kind":"folder","item":{"scan":3,"node":7}}"#).unwrap();
         assert!(matches!(root, ScanRoot::Folder { item: ItemRef { scan: 3, node: 7 } }));
+    }
+
+    // Verdicts, the removal list and the holding area.
+
+    /// The judged drive as scan 1. Nothing in it exists on this PC.
+    fn judged() -> (AppState, u32) {
+        let state = AppState::for_tests(r"C:\no such folder\Held".into());
+        let scan = state.load(judged_index(NOW), r"C:\".into(), true);
+        (state, scan)
+    }
+
+    fn judged_node(path: &str) -> u32 {
+        find(&judged_index(NOW), path).0
+    }
+
+    struct Real {
+        tmp: tempfile::TempDir,
+        state: AppState,
+        scan: u32,
+    }
+
+    /// A project with its proof on the real drive, scanned, with a holding area beside it.
+    fn real() -> Real {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join(r"work\app");
+        std::fs::create_dir_all(app.join(r"node_modules\x")).unwrap();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        for (name, bytes) in [("package.json", 2), ("pnpm-lock.yaml", 3), (r"src\main.ts", 10), (r"node_modules\x\index.js", 100)] {
+            std::fs::write(app.join(name), vec![7u8; bytes]).unwrap();
+        }
+        let root = tmp.path().join("work");
+        let index = scan(&root, Classifier::new(vec![]), &[], &ScanOptions::default(), &AtomicBool::new(false), &mut |_, _| {})
+            .unwrap();
+        let state = AppState::for_tests(tmp.path().join("Held"));
+        let scan = state.load(index, root, false);
+        Real { tmp, state, scan }
+    }
+
+    impl Real {
+        fn at(&self, below: &str) -> PathBuf {
+            self.tmp.path().join("work").join(below)
+        }
+
+        fn node(&self, below: &str) -> u32 {
+            let guard = self.state.lock();
+            let index = &guard.as_ref().unwrap().index;
+            (0..index.len() as u32).find(|&id| index.path(NodeId(id)) == Some(self.at(below))).unwrap()
+        }
+
+        fn remove(&self, below: &[&str]) -> Vec<RemovalResult> {
+            let nodes = below.iter().map(|path| self.node(path)).collect();
+            let mut told = 0;
+            let done = remove_items(&self.state, self.scan, nodes, &mut |_| told += 1).unwrap();
+            assert_eq!(told, done.len());
+            done
+        }
+
+        fn safe_rows(&self) -> usize {
+            let query = Query { scope: Scope::Roots { verdict: Verdict::Safe }, ..files_query() };
+            query_rows(&self.state, self.scan, query).unwrap().total
+        }
+    }
+
+    fn held_refs(done: &[RemovalResult]) -> Vec<HeldRef> {
+        done.iter()
+            .map(|result| match result {
+                RemovalResult::Moved { held, .. } => *held,
+                other => panic!("not moved: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn item_detail_carries_the_explanation() {
+        let (s, scan) = judged();
+        let detail = get_item(&s, ItemRef { scan, node: judged_node(r"C:\code\app\node_modules") }).unwrap();
+        assert_eq!(detail.explanation.verdict, Verdict::Safe);
+        assert!(!detail.explanation.proof.is_empty());
+    }
+
+    #[test]
+    fn review_sorts_items_and_totals_frees_together() {
+        let (s, scan) = judged();
+        let paths = [r"C:\code\app\node_modules\x\index.js", r"C:\code\app\node_modules", r"C:\code\app\src\main.ts", r"C:\Windows\notepad.exe"];
+        let review = review_removal(&s, scan, paths.map(judged_node).to_vec()).unwrap();
+        let shown = |lines: &[RemovalLine]| lines.iter().map(|line| line.path.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(&review.safe), [paths[1]]);
+        assert_eq!(shown(&review.review), [paths[2]]);
+        let mut refused = shown(&review.refused);
+        refused.sort();
+        assert_eq!(refused, [paths[3], paths[0]]);
+        assert!(review.refused.iter().all(|line| line.explanation.cannot_remove.is_some()));
+        let inside = review.refused.iter().find(|line| line.path == paths[0]).unwrap();
+        assert_eq!(inside.explanation.cannot_remove.as_deref(), Some("Already included with node_modules."));
+        assert_eq!(review.frees, 110);
+        assert!(matches!(review_removal(&s, scan, vec![9_999]), Err(AppError::NotFound)));
+    }
+
+    #[test]
+    fn an_item_inside_a_refused_one_stands_on_its_own() {
+        let (s, scan) = judged();
+        let nodes = [r"C:\", r"C:\code\app\node_modules"].map(judged_node).to_vec();
+        let review = review_removal(&s, scan, nodes).unwrap();
+        assert_eq!((review.safe.len(), review.refused.len(), review.frees), (1, 1, 100));
+    }
+
+    #[test]
+    fn review_changes_nothing() {
+        let r = real();
+        let nodes = vec![r.node(r"app\node_modules"), r.node(r"app\src")];
+        let review = review_removal(&r.state, r.scan, nodes).unwrap();
+        assert_eq!((review.safe.len(), review.review.len()), (1, 1));
+        assert_eq!(review.holding, r.tmp.path().join("Held").to_string_lossy());
+        assert!(r.at(r"app\node_modules\x\index.js").exists() && r.at(r"app\src\main.ts").exists());
+        assert!(!r.tmp.path().join("Held").exists());
+        assert!(!get_summary(&r.state).unwrap().stale);
+    }
+
+    #[test]
+    fn removal_checks_the_scan_and_the_ids() {
+        let r = real();
+        assert!(matches!(review_removal(&r.state, 99, vec![1]), Err(AppError::StaleScan)));
+        assert!(matches!(remove_items(&r.state, 99, vec![1], &mut |_| ()), Err(AppError::StaleScan)));
+        assert!(matches!(remove_items(&r.state, r.scan, vec![1, 9_999], &mut |_| ()), Err(AppError::NotFound)));
+        assert!(!r.tmp.path().join("Held").exists());
+        assert!(!r.state.scanning.load(Ordering::SeqCst), "the mark is cleared after a refusal");
+    }
+
+    #[test]
+    fn removal_is_refused_while_a_scan_runs() {
+        let r = real();
+        r.state.scanning.store(true, Ordering::SeqCst);
+        let node = r.node(r"app\node_modules");
+        assert!(matches!(remove_items(&r.state, r.scan, vec![node], &mut |_| ()), Err(AppError::ScanRunning)));
+        assert!(r.at(r"app\node_modules").exists());
+        assert!(r.state.scanning.load(Ordering::SeqCst), "the scan's own mark is left alone");
+    }
+
+    #[test]
+    fn removal_is_off_when_elevated() {
+        let mut r = real();
+        assert!(!get_summary(&r.state).unwrap().elevated);
+        r.state.elevated = true;
+        let node = r.node(r"app\node_modules");
+        assert!(matches!(remove_items(&r.state, r.scan, vec![node], &mut |_| ()), Err(AppError::Elevated)));
+        assert!(r.at(r"app\node_modules").exists());
+        assert!(get_summary(&r.state).unwrap().elevated);
+    }
+
+    #[test]
+    fn remove_then_restore_brings_the_row_back() {
+        let r = real();
+        assert_eq!(r.safe_rows(), 1);
+        let refs = held_refs(&r.remove(&[r"app\node_modules"]));
+        assert_eq!(refs[0].drive, 'T');
+        assert!(get_summary(&r.state).unwrap().stale);
+        assert_eq!(r.safe_rows(), 0);
+        let list = list_held(&r.state);
+        assert_eq!((list.items.len(), list.items[0].at, list.unusable.len()), (1, refs[0], 0));
+        assert_eq!((list.size, list.frees), (list.items[0].item.size, list.items[0].item.frees));
+
+        let back = restore_items(&r.state, refs);
+        assert!(matches!(&back[..], [RestoreResult::Restored { path, .. }] if *path == r.at(r"app\node_modules").to_string_lossy()));
+        assert!(r.at(r"app\node_modules\x\index.js").exists());
+        assert_eq!(r.safe_rows(), 1);
+        assert!(list_held(&r.state).items.is_empty());
+    }
+
+    #[test]
+    fn restore_is_blocked_when_the_place_is_taken() {
+        let r = real();
+        let refs = held_refs(&r.remove(&[r"app\node_modules"]));
+        std::fs::create_dir(r.at(r"app\node_modules")).unwrap();
+        let why = "Something is there now, so it was not put back. Move or rename what is there, then try again.";
+        assert!(matches!(&restore_items(&r.state, refs)[..], [RestoreResult::Blocked { why: told, .. }] if told == why));
+        assert_eq!(list_held(&r.state).items.len(), 1);
+        assert_eq!(r.safe_rows(), 0, "it is not listed again");
+    }
+
+    #[test]
+    fn empty_deletes_for_good_and_only_what_was_chosen() {
+        let r = real();
+        let refs = held_refs(&r.remove(&[r"app\node_modules", r"app\src"]));
+        assert!(matches!(empty_holding(&r.state, vec![refs[0]])[..], [EmptyResult::Emptied { at }] if at == refs[0]));
+        let left = list_held(&r.state).items;
+        assert_eq!((left.len(), left[0].at), (1, refs[1]));
+    }
+
+    #[test]
+    fn a_held_ref_memoger_does_not_know_is_blocked() {
+        let r = real();
+        let unknown = "Memoger has no record of that item.";
+        for (state, at) in [(&r.state, HeldRef { drive: 'T', id: 7 }), (&AppState::new(), HeldRef { drive: '#', id: 1 })] {
+            assert!(matches!(&restore_items(state, vec![at])[..], [RestoreResult::Blocked { why, .. }] if why == unknown));
+            assert!(matches!(&empty_holding(state, vec![at])[..], [EmptyResult::Failed { why, .. }] if why == unknown));
+        }
+        assert!(!r.tmp.path().join("Held").exists());
+    }
+
+    #[test]
+    fn a_holding_folder_that_cannot_be_used_is_named() {
+        // Otherwise the things held in it would silently be missing from the list.
+        let r = real();
+        std::fs::write(r.tmp.path().join("Held"), "not a folder").unwrap();
+        let list = list_held(&r.state);
+        assert!(list.items.is_empty());
+        assert_eq!(list.unusable.len(), 1);
+        assert!(list.unusable[0].starts_with(&*r.tmp.path().join("Held").to_string_lossy()), "{:?}", list.unusable);
+    }
+
+    #[test]
+    fn the_holding_area_is_not_listed_in_the_middle_of_a_removal() {
+        // Listing settles what an interrupted run left, and a move going on looks like one.
+        let r = real();
+        let nodes = vec![r.node(r"app\node_modules")];
+        let state = &r.state;
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            remove_items(state, r.scan, nodes, &mut |_| {
+                let tx = tx.clone();
+                scope.spawn(move || tx.send(list_held(state).items.len()));
+                assert!(rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(), "listed during a removal");
+            })
+            .unwrap();
+            assert_eq!(rx.recv().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn every_place_is_a_fixed_target() {
+        assert_eq!(place_target(Place::InstalledApps), "ms-settings:appsfeatures");
+        assert_eq!(place_target(Place::Storage), "ms-settings:storagesense");
+        assert_eq!(place_target(Place::RecycleBin), "shell:RecycleBinFolder");
+    }
+
+    #[test]
+    fn results_reach_the_interface_tagged_by_kind() {
+        use serde_json::{json, to_value};
+        let at: HeldRef = serde_json::from_str(r#"{"drive":"C","id":7}"#).unwrap();
+        assert_eq!(
+            to_value(RemovalResult::Moved { node: 3, held: at }).unwrap(),
+            json!({ "kind": "moved", "node": 3, "held": { "drive": "C", "id": 7 } })
+        );
+        assert_eq!(
+            to_value(RestoreResult::Blocked { at, why: "x".into() }).unwrap(),
+            json!({ "kind": "blocked", "at": { "drive": "C", "id": 7 }, "why": "x" })
+        );
+        assert_eq!(to_value(AppError::Elevated).unwrap(), json!({ "kind": "elevated" }));
     }
 }

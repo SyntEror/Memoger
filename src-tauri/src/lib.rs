@@ -18,6 +18,12 @@ pub fn run() {
             commands::query_rows,
             commands::get_item,
             commands::open_in_explorer,
+            commands::review_removal,
+            commands::remove_items,
+            commands::list_held,
+            commands::restore_items,
+            commands::empty_holding,
+            commands::open_place,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Memoger");

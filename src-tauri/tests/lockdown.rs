@@ -54,3 +54,41 @@ fn no_network_or_general_file_plugins() {
         assert!(!manifest.contains(banned), "{banned} must not be a dependency");
     }
 }
+
+#[test]
+fn the_interface_can_call_exactly_these_commands() {
+    let source = include_str!("../src/lib.rs");
+    let list = source.split_once("generate_handler![").unwrap().1.split_once(']').unwrap().0;
+    let names: Vec<&str> = list.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
+    assert_eq!(
+        names,
+        [
+            "commands::list_drives",
+            "commands::start_scan",
+            "commands::cancel_scan",
+            "commands::get_summary",
+            "commands::query_rows",
+            "commands::get_item",
+            "commands::open_in_explorer",
+            "commands::review_removal",
+            "commands::remove_items",
+            "commands::list_held",
+            "commands::restore_items",
+            "commands::empty_holding",
+            "commands::open_place",
+        ]
+    );
+}
+
+#[test]
+fn commands_take_ids_never_paths() {
+    let source = include_str!("../src/commands.rs");
+    let commands: Vec<&str> = source.split("#[tauri::command").skip(1).collect();
+    assert_eq!(commands.len(), 13);
+    for command in commands {
+        let parameters = command.split_once("fn ").unwrap().1.split_once(") ").unwrap().0;
+        for banned in ["String", "str", "Path"] {
+            assert!(!parameters.contains(banned), "{parameters}");
+        }
+    }
+}
