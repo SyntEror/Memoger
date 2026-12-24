@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memoger_core::detect::{detect_zones, shared_stores};
+use memoger_core::detect::{classifier, shared_stores};
 use memoger_core::index::{NodeId, NodeKind};
 use memoger_core::query::{Page, Query};
 use memoger_core::scan::{ScanError, ScanOptions, scan};
 use memoger_core::volume::{Drive, fixed_ntfs_drives, reconcile};
-use memoger_core::zone::{Classifier, Env};
+use memoger_core::zone::Env;
 
 use crate::dto::{AppError, ItemDetail, ItemRef, ScanProgress, ScanRoot, Summary};
 use crate::state::{AppState, Loaded};
@@ -77,7 +77,7 @@ pub fn start_scan(
     let env = Env::from_process();
     let index = scan(
         &path,
-        Classifier::new(detect_zones(&env)),
+        classifier(&env),
         &shared_stores(&env),
         &ScanOptions { above, ..ScanOptions::default() },
         &state.cancel,

@@ -1,4 +1,5 @@
-//! The twelve categories. Every file is in exactly one, so the tiles add up to the scanned total.
+//! The twelve categories, and a thirteenth bucket for Memoger's own holding area. Every file is in
+//! exactly one, so the tiles and the holding area add up to the scanned total.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,11 +18,13 @@ pub enum Category {
     Documents,
     Archives,
     Other,
+    /// What Memoger moved into its holding area. Never a file type, only that location.
+    Holding,
 }
 
 impl Category {
-    pub const COUNT: usize = 12;
-    pub const ALL: [Category; 12] = [
+    pub const COUNT: usize = 13;
+    pub const ALL: [Category; 13] = [
         Category::System,
         Category::RecycleBin,
         Category::Caches,
@@ -34,6 +37,7 @@ impl Category {
         Category::Documents,
         Category::Archives,
         Category::Other,
+        Category::Holding,
     ];
 
     /// Position in `ALL`, and in every `[u64; Category::COUNT]` of bytes per category.
@@ -86,6 +90,17 @@ mod tests {
         assert_eq!(Category::ALL.len(), Category::COUNT);
         for (i, c) in Category::ALL.iter().enumerate() {
             assert_eq!(c.index(), i);
+        }
+    }
+
+    #[test]
+    fn holding_is_a_thirteenth_bucket() {
+        assert_eq!(Category::COUNT, 13);
+        assert_eq!(Category::ALL.len(), 13);
+        assert_eq!(Category::ALL[12], Category::Holding);
+        assert_eq!(serde_json::to_string(&Category::Holding).unwrap(), "\"holding\"");
+        for name in ["x.mp4", "x.zip", "x", "Memoger Holding"] {
+            assert_ne!(file_type_category(name), Category::Holding, "{name}");
         }
     }
 

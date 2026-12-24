@@ -7,22 +7,22 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use memoger_core::category::Category;
-use memoger_core::detect::{detect_zones, shared_stores};
+use memoger_core::detect::{classifier, shared_stores};
 use memoger_core::scan::{ScanOptions, scan};
-use memoger_core::zone::{Classifier, Env};
+use memoger_core::zone::Env;
 
 fn main() {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
     let env = Env::from_process();
     let started = Instant::now();
-    let zones = detect_zones(&env);
-    println!("{} known locations detected in {:.2?}", zones.len(), started.elapsed());
+    let classifier = classifier(&env);
+    println!("known locations detected in {:.2?}", started.elapsed());
 
     let mut first_progress = None;
     let mut reports = 0u32;
     let scanned = scan(
         &root,
-        Classifier::new(zones),
+        classifier,
         &shared_stores(&env),
         &ScanOptions::default(),
         &AtomicBool::new(false),

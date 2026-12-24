@@ -6,11 +6,13 @@ use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
 use super::locations::known_zones;
 use crate::category::Category;
+use crate::rules::RuleId;
 use crate::zone::{Env, Owner, OwnerKind, Zone};
 
 #[derive(Debug, Clone)]
 pub struct InstalledProgram {
     pub name: String,
+    pub publisher: Option<String>,
     pub install_location: Option<PathBuf>,
 }
 
@@ -28,7 +30,8 @@ pub fn read_installed_programs() -> Vec<InstalledProgram> {
             let Ok(key) = uninstall.open(&entry) else { continue };
             let Ok(name) = key.get_string("DisplayName") else { continue };
             let install_location = key.get_string("InstallLocation").ok().and_then(|l| clean_location(&l));
-            programs.push(InstalledProgram { name, install_location });
+            let publisher = key.get_string("Publisher").ok().filter(|p| !p.trim().is_empty());
+            programs.push(InstalledProgram { name, publisher, install_location });
         }
     }
     programs
@@ -68,14 +71,18 @@ pub fn program_zones(programs: &[InstalledProgram], env: &Env) -> Vec<Zone> {
             let is_game = location
                 .components()
                 .any(|part| GAME_LIBRARY_FOLDERS.iter().any(|g| part.as_os_str().eq_ignore_ascii_case(g)));
-            let (category, kind) =
-                if is_game { (Category::Games, OwnerKind::Game) } else { (Category::Apps, OwnerKind::Program) };
+            let (category, kind, rule) = if is_game {
+                (Category::Games, OwnerKind::Game, RuleId::InstalledGame)
+            } else {
+                (Category::Apps, OwnerKind::Program, RuleId::InstalledProgram)
+            };
             specific.then(|| Zone {
                 tool_homes: false,
                 path: location.clone(),
                 category: Some(category),
                 owner: Some(Owner { name: program.name.clone(), kind, confirmed: true }),
                 child_owner: false,
+                rule,
             })
         })
         .collect()
@@ -90,7 +97,7 @@ mod tests {
     #[test]
     fn only_a_specific_install_folder_becomes_a_zone() {
         let env = Env::fake(r"C:\", r"C:\Users\b");
-        let p = |n: &str, l: &str| InstalledProgram { name: n.into(), install_location: Some(l.into()) };
+        let p = |n: &str, l: &str| InstalledProgram { name: n.into(), publisher: None, install_location: Some(l.into()) };
         let z = program_zones(
             &[
                 p("Docker Desktop", r"C:\Program Files\Docker"),
@@ -100,7 +107,7 @@ mod tests {
                 p("Broken D", r"C:\Users\b"),
                 p("Broken E", r"c:\windows\System32\DriverStore"),
                 p("Broken F", r"relative\folder"),
-                InstalledProgram { name: "No location".into(), install_location: None },
+                InstalledProgram { name: "No location".into(), publisher: None, install_location: None },
             ],
             &env,
         );
@@ -111,6 +118,20 @@ mod tests {
             z[0].owner,
             Some(Owner { name: "Docker Desktop".into(), kind: OwnerKind::Program, confirmed: true })
         );
+    }
+
+    #[test]
+    fn program_and_game_zones_name_their_rule() {
+        let env = Env::fake(r"C:\", r"C:\Users\b");
+        let p = |n: &str, l: &str| InstalledProgram { name: n.into(), publisher: None, install_location: Some(l.into()) };
+        let z = program_zones(&[p("Docker Desktop", r"C:\Program Files\Docker"), p("Cyberpunk 2077", r"C:\Games\Cyberpunk 2077")], &env);
+        assert_eq!(z[0].rule, RuleId::InstalledProgram);
+        assert_eq!(z[1].rule, RuleId::InstalledGame);
+    }
+
+    #[test]
+    fn installed_programs_carry_their_publisher() {
+        assert!(read_installed_programs().iter().any(|p| p.publisher.as_deref().is_some_and(|name| !name.is_empty())));
     }
 
     #[test]
@@ -130,7 +151,7 @@ mod tests {
     #[test]
     fn a_program_installed_in_a_games_folder_is_a_game() {
         let env = Env::fake(r"C:\", r"C:\Users\b");
-        let p = |n: &str, l: &str| InstalledProgram { name: n.into(), install_location: Some(l.into()) };
+        let p = |n: &str, l: &str| InstalledProgram { name: n.into(), publisher: None, install_location: Some(l.into()) };
         let z = program_zones(
             &[
                 p("Cyberpunk 2077", r"C:\Games\Cyberpunk 2077"),

@@ -796,7 +796,7 @@ mod tests {
 
     fn zone(path: &str, category: Option<Category>, owner: Option<(&str, OwnerKind)>, child_owner: bool) -> Zone {
         let owner = owner.map(|(name, kind)| Owner { name: name.into(), kind, confirmed: true });
-        Zone { path: path.into(), category, owner, child_owner, tool_homes: false }
+        Zone { path: path.into(), category, owner, child_owner, tool_homes: false, rule: crate::rules::RuleId::Default }
     }
 
     fn info(index: &Index, path: &str) -> NodeInfo {

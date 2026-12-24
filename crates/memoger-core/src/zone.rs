@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::category::Category;
+use crate::rules::RuleId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +21,12 @@ pub enum OwnerKind {
     Project,
     ToolCache,
     You,
+    /// Memoger's own holding area.
+    Memoger,
 }
+
+/// The folder at the root of a drive that holds what Memoger moved off that drive.
+pub const HOLDING_DIR: &str = "Memoger Holding";
 
 /// What an item belongs to. `confirmed` is false when the only evidence is a name match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -43,6 +49,8 @@ pub struct Zone {
     /// A folder directly inside whose name starts with a dot is a tool's own folder (`.bun`,
     /// `.vscode`): it is that tool's by name, and nothing in it is a project.
     pub tool_homes: bool,
+    /// The row of the rule table that decides for this folder and what is below it.
+    pub rule: RuleId,
 }
 
 /// The folders of this Windows installation and this user.
@@ -55,7 +63,8 @@ pub struct Env {
     pub user_profile: PathBuf,
     pub local_app_data: PathBuf,
     pub roaming_app_data: PathBuf,
-    pub one_drive: Option<PathBuf>,
+    /// Folders that sync to the cloud: the OneDrive folders the environment names.
+    pub cloud_roots: Vec<PathBuf>,
 }
 
 impl Env {
@@ -77,7 +86,7 @@ impl Env {
             program_data: var("ProgramData").unwrap_or(fallback.program_data),
             local_app_data: var("LOCALAPPDATA").unwrap_or_else(|| user_profile.join(r"AppData\Local")),
             roaming_app_data: var("APPDATA").unwrap_or_else(|| user_profile.join(r"AppData\Roaming")),
-            one_drive: var("OneDrive"),
+            cloud_roots: cloud_roots(["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].map(var)),
             user_profile,
         }
     }
@@ -92,19 +101,39 @@ impl Env {
             program_data: drive.join("ProgramData"),
             local_app_data: user.join(r"AppData\Local"),
             roaming_app_data: user.join(r"AppData\Roaming"),
-            one_drive: None,
+            cloud_roots: Vec::new(),
             user_profile: user,
             system_drive: drive,
         }
     }
 }
 
-/// Answers "is this exact folder a known zone?", ignoring letter case.
+/// Each folder once, whatever its letter case or trailing backslash.
+pub fn cloud_roots(values: impl IntoIterator<Item = Option<PathBuf>>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for path in values.into_iter().flatten() {
+        if !roots.iter().any(|known| key(known) == key(&path)) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+/// Lowercase letters and digits only: "Brave Software, Inc." -> "bravesoftwareinc".
+pub fn squash(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Answers "is this exact folder a known zone?", ignoring letter case, and "does an installed
+/// program's name claim this folder name?".
+#[derive(Clone)]
 pub struct Classifier {
     zones: Vec<Zone>,
     exact: HashMap<String, usize>,
     /// Zones with a `*` segment, as lowercase segments. There are only a handful.
     wildcard: Vec<(Vec<String>, usize)>,
+    /// (a program's name or publisher, squashed; the name to show).
+    claims: Vec<(String, String)>,
 }
 
 impl Classifier {
@@ -120,7 +149,24 @@ impl Classifier {
                 exact.insert(key, i);
             }
         }
-        Classifier { zones, exact, wildcard }
+        Classifier { zones, exact, wildcard, claims: Vec::new() }
+    }
+
+    /// Each claim: (a program's name or publisher, the name to show).
+    pub fn with_claims(mut self, claims: Vec<(String, String)>) -> Self {
+        self.claims = claims.into_iter().map(|(claim, shown)| (squash(&claim), shown)).collect();
+        self
+    }
+
+    /// The installed program a folder name matches: the squashed folder name has at least three
+    /// characters and a squashed claim starts with it. A name match is never proof: it can make
+    /// a folder Keep, and nothing Safe.
+    pub fn claimed_by(&self, folder: &str) -> Option<&str> {
+        let name = squash(folder);
+        if name.chars().count() < 3 {
+            return None;
+        }
+        self.claims.iter().find(|(claim, _)| claim.starts_with(&name)).map(|(_, shown)| shown.as_str())
     }
 
     /// The zone whose path is exactly `dir`. Folders below a zone get `None` here.
@@ -174,7 +220,7 @@ mod tests {
     use std::path::Path;
 
     fn zone(path: &str, category: Option<Category>) -> Zone {
-        Zone { path: path.into(), category, owner: None, child_owner: false, tool_homes: false }
+        Zone { path: path.into(), category, owner: None, child_owner: false, tool_homes: false, rule: RuleId::Default }
     }
 
     #[test]
@@ -229,6 +275,49 @@ mod tests {
         assert_eq!(env.local_app_data, Path::new(r"C:\Users\b\AppData\Local"));
         assert_eq!(env.roaming_app_data, Path::new(r"C:\Users\b\AppData\Roaming"));
         assert_eq!(env.program_files.len(), 2);
-        assert!(env.one_drive.is_none());
+        assert!(env.cloud_roots.is_empty());
+    }
+
+    #[test]
+    fn folder_names_are_matched_to_installed_programs() {
+        let c = Classifier::new(vec![]).with_claims(vec![
+            ("Docker Desktop".into(), "Docker Desktop".into()),
+            ("Google LLC".into(), "Google Chrome".into()),
+            ("Brave Software Inc".into(), "Brave".into()),
+        ]);
+        assert_eq!(c.claimed_by("Docker"), Some("Docker Desktop"));
+        assert_eq!(c.claimed_by("google"), Some("Google Chrome")); // by publisher
+        assert_eq!(c.claimed_by("BraveSoftware"), Some("Brave")); // spaces do not matter
+        assert_eq!(c.claimed_by("Go"), None); // too short to mean anything
+        assert_eq!(c.claimed_by("Zed"), None);
+        assert_eq!(c.claimed_by("Docker Desktop Installer"), None); // longer than the claim: not claimed
+        assert_eq!(Classifier::new(vec![]).claimed_by("Docker"), None);
+    }
+
+    #[test]
+    fn squashing_keeps_letters_and_digits_only() {
+        assert_eq!(squash("Brave Software, Inc."), "bravesoftwareinc");
+        assert_eq!(squash("7-Zip 24.08 (x64)"), "7zip2408x64");
+        assert_eq!(squash(" - "), "");
+    }
+
+    #[test]
+    fn cloud_roots_come_from_every_onedrive_variable_once() {
+        let roots = cloud_roots([
+            Some(PathBuf::from(r"C:\Users\b\OneDrive")),
+            Some(PathBuf::from(r"c:\users\B\onedrive\")),
+            Some(PathBuf::from(r"C:\Users\b\OneDrive - Work")),
+            None,
+        ]);
+        assert_eq!(roots, vec![PathBuf::from(r"C:\Users\b\OneDrive"), PathBuf::from(r"C:\Users\b\OneDrive - Work")]);
+        assert!(cloud_roots([None, None, None]).is_empty());
+    }
+
+    #[test]
+    fn a_classifier_can_be_copied() {
+        let c = Classifier::new(vec![zone(r"C:\Games", Some(Category::Games))]).with_claims(vec![("Docker".into(), "Docker".into())]);
+        let copy = c.clone();
+        assert!(copy.zone_at(Path::new(r"c:\games")).is_some());
+        assert_eq!(copy.claimed_by("Docker"), Some("Docker"));
     }
 }

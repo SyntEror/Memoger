@@ -70,6 +70,7 @@ fn game_zone(path: PathBuf, name: &str) -> Zone {
         category: Some(Category::Games),
         owner: Some(Owner { name: name.to_owned(), kind: OwnerKind::Game, confirmed: true }),
         child_owner: false,
+        rule: crate::rules::RuleId::InstalledGame,
     }
 }
 
@@ -186,6 +187,7 @@ mod tests {
         assert_eq!(game.owner.as_ref().unwrap().name, "Counter-Strike 2");
         assert!(game.owner.as_ref().unwrap().confirmed);
         assert_eq!(z.len(), 3);
+        assert!(z.iter().all(|z| z.rule == crate::rules::RuleId::InstalledGame), "every Steam zone is an installed game");
     }
 
     #[test]
@@ -205,5 +207,6 @@ mod tests {
         assert_eq!(z.len(), 1);
         assert_eq!(z[0].path, std::path::Path::new(r"D:\Epic\Fortnite"));
         assert_eq!(z[0].owner.as_ref().unwrap().name, "Fortnite");
+        assert_eq!(z[0].rule, crate::rules::RuleId::InstalledGame);
     }
 }
