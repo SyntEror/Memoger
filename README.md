@@ -19,7 +19,7 @@ like a polished paid app all the same.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot-light.png" alt="Memoger's window: the drive bar, twelve category tiles, the folder list and the detail panel" width="900">
+    <img src="docs/screenshot-light.png" alt="Memoger's window: its own title bar and menu, the drive bar, twelve category tiles, the folder list and the detail panel" width="900">
   </picture>
 </p>
 
@@ -54,10 +54,53 @@ This is step 1 of three: see everything.
   category, owner, dates, where a link points, and a note when a file is shared with
   another location.
 - **Open in File Explorer** for any row.
+- **Its own title bar and menu** in place of the one Windows draws: File, View, Sort and
+  Help, each entry something the window already does. See
+  [The window and its menu](#the-window-and-its-menu).
 - Light and dark, following Windows.
 
 In testing, a full scan of a 2 TB drive holding 7.8 million files took about 31 seconds
 and used about 1 GB of memory. Other hardware will differ.
+
+## The window and its menu
+
+Memoger draws its own title bar. Drag it to move the window, double-click it to maximize,
+and resize the window from its edges as usual. Minimize, maximize or restore, and close
+are at the right.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/menu-dark.png">
+    <img src="docs/menu-light.png" alt="The title bar with the View menu open: Folders, All files, Biggest files, Grouped, and Up one level, each with its shortcut" width="640">
+  </picture>
+</p>
+
+| Menu | What is in it |
+| --- | --- |
+| **File** | Scan a drive, scan only the selected folder, cancel a scan, open the selected item in File Explorer, exit |
+| **View** | Folders, All files, Biggest files, Grouped, and up one level |
+| **Sort** | What to sort by, and descending or ascending |
+| **Help** | About Memoger |
+
+An entry that cannot be used right now is greyed, and the menus show the view and the
+sort order the list is in.
+
+| Key | What it does |
+| --- | --- |
+| `Alt` or `F10` | Go to the menu bar. `Alt` again or `Esc` leaves it |
+| `Alt` + `F`, `V`, `S` or `H` | Open that menu |
+| Arrow keys, `Home`, `End` | Move along the bar and inside a menu |
+| `Enter` or `Space` | Choose the entry |
+| `Esc` | Close the menu, then leave the bar |
+| `Ctrl` + `1`, `2`, `3`, `4` | Folders, All files, Biggest files, Grouped |
+| `Alt` + `Up` | Up one level |
+| `Ctrl` + `E` | Open the selected item in File Explorer |
+| `Alt` + `F4` | Exit |
+
+Because the bar is the app's own, two things a Windows title bar does are missing:
+resting the pointer on the maximize button does not show Windows 11's snap layouts, and a
+right-click on the bar opens no window menu. The Windows key with the up or down arrow
+still maximizes and restores the window, and `Alt` + `Space` still opens the window menu.
 
 ## What it does not do yet
 
@@ -84,9 +127,10 @@ The plan step 1 was built from is in
   [src-tauri/tests/lockdown.rs](src-tauri/tests/lockdown.rs) fail if that changes.
 - **Links are never followed.** Junctions, symbolic links and mount points are listed as
   links with the place they point to. Nothing behind them is counted or opened.
-- **A narrow interface.** The window can call seven commands of Memoger's own and nothing
-  else. It names items by id, never by path, and "Open in File Explorer" passes the path
-  as an argument, not through a shell.
+- **A narrow interface.** The window can call seven commands of Memoger's own, the four
+  window calls its title bar needs (drag, minimize, maximize or restore, close), and
+  nothing else. It names items by id, never by path, and "Open in File Explorer" passes
+  the path as an argument, not through a shell.
 - **No administrator rights.** A folder Windows refuses is listed as unread. It is never
   skipped silently or counted as empty.
 
@@ -151,6 +195,8 @@ crates/memoger-core/      the scanner, the index and the queries; no interface c
   examples/scan.rs        command-line scan with timings
 src-tauri/                the app shell: seven commands, state, security settings
 src/                      the interface: React and TypeScript
+  components/TitleBar.tsx the window's own bar and the About dialog
+  components/MenuBar.tsx  the menu bar and its keyboard handling
   styles/tokens.css       colours, type and spacing
 docs/superpowers/         the design and the step 1 plan
 docs/brand/               the icon and banner (SVG sources and exports)
