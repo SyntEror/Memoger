@@ -3,6 +3,7 @@ import * as api from "./api";
 import { CategoryTiles } from "./components/CategoryTiles";
 import { DetailPanel } from "./components/DetailPanel";
 import { dialogOpen } from "./components/Dialog";
+import { HoldingArea } from "./components/HoldingArea";
 import { ItemList, type ListHandle } from "./components/ItemList";
 import { SORT_LABEL, VIEW_LABEL, type View } from "./components/ListControls";
 import type { MenuDef } from "./components/MenuBar";
@@ -11,7 +12,7 @@ import { RemovalTray } from "./components/RemovalTray";
 import { AboutDialog, TitleBar } from "./components/TitleBar";
 import { TopStrip } from "./components/TopStrip";
 import { formatBytes } from "./format";
-import type { Sort } from "./types";
+import type { ScanRoot, Sort } from "./types";
 import { useMemoger } from "./useMemoger";
 
 /** The scan root's folders, filling in while the scan runs. */
@@ -37,6 +38,22 @@ export default function App() {
   const list = useRef<ListHandle>(null);
   const [about, setAbout] = useState(false);
   const [reviewing, setReviewing] = useState(false);
+  const [holding, setHolding] = useState(false);
+  const notes = { settled: m.settled, unusable: m.held?.unusable ?? [], onDismiss: m.dismissSettled };
+
+  const scan = (root: ScanRoot) => {
+    setHolding(false);
+    void m.startScan(root);
+  };
+  /** The scan on screen, from the start. */
+  const scanAgain = () => {
+    if (!summary) return;
+    scan(
+      summary.wholeDrive
+        ? { kind: "drive", letter: summary.root[0] }
+        : { kind: "folder", item: { scan: summary.scan, node: summary.rootNode } },
+    );
+  };
 
   const putBackLast = async () => {
     try {
@@ -53,7 +70,7 @@ export default function App() {
    * here, at the moment a menu opens or a shortcut is pressed.
    */
   const menus = (): MenuDef[] => {
-    const shown = list.current; // null before a scan and while one runs
+    const shown = holding ? null : list.current; // null before a scan, while one runs, and behind the holding area
     const selected = shown && m.selected;
     const sorts = (Object.keys(SORT_LABEL) as Sort[]).filter((sort) => sort !== "accessed" || summary?.lastAccessRecorded);
     const all: MenuDef[] = [
@@ -63,13 +80,14 @@ export default function App() {
           ...m.drives.map((drive) => ({
             label: `Scan ${drive.letter}:`,
             disabled: scanning,
-            onSelect: () => void m.startScan({ kind: "drive", letter: drive.letter }),
+            onSelect: () => scan({ kind: "drive", letter: drive.letter }),
           })),
+          { label: "Scan again", disabled: scanning || !summary, onSelect: scanAgain },
           { separator: true },
           {
             label: "Scan only the selected folder",
             disabled: !selected || shown.selectedKind !== "dir",
-            onSelect: () => selected && void m.startScan({ kind: "folder", item: selected }),
+            onSelect: () => selected && scan({ kind: "folder", item: selected }),
           },
           { label: "Cancel scan", disabled: !scanning, onSelect: m.cancelScan },
           { separator: true },
@@ -110,6 +128,7 @@ export default function App() {
           { label: "Clear removal list", disabled: !m.basket.length, onSelect: m.clearBasket },
           { separator: true },
           { label: "Put back what was just moved", disabled: !m.lastMoved.length, onSelect: () => void putBackLast() },
+          { label: "Open holding area", onSelect: () => setHolding(true) },
         ],
       },
       {
@@ -145,7 +164,8 @@ export default function App() {
   return (
     <div className="window">
       <TitleBar menus={menus} />
-      <main className="app">
+      {/* Only hidden behind the holding area, so the list keeps its place. */}
+      <main className="app" hidden={holding}>
         <TopStrip
           drives={m.drives}
           picture={picture}
@@ -154,7 +174,12 @@ export default function App() {
           reconciliation={summary?.reconciliation ?? null}
           unreadable={summary?.unreadable ?? []}
           error={m.error}
-          onScan={m.startScan}
+          held={m.held}
+          notes={notes}
+          stale={summary?.stale ?? false}
+          onOpenHolding={() => setHolding(true)}
+          onScanAgain={scanAgain}
+          onScan={scan}
           onCancel={m.cancelScan}
           onDismissError={m.dismissError}
         />
@@ -196,7 +221,7 @@ export default function App() {
                 basket={m.basket}
                 onToggle={m.toggleBasket}
                 removal={!summary.elevated}
-                onScanFolder={(item) => m.startScan({ kind: "folder", item })}
+                onScanFolder={(item) => scan({ kind: "folder", item })}
                 onError={m.report}
               />
             </div>
@@ -206,6 +231,20 @@ export default function App() {
           <RemovalTray count={m.basket.length} frees={m.basketFrees} onReview={() => setReviewing(true)} onClear={m.clearBasket} />
         )}
       </main>
+      {holding && (
+        <main className="app app-holding">
+          <HoldingArea held={m.held} notes={notes} onClose={() => setHolding(false)} onChanged={m.left} onError={m.report} />
+          {m.error && (
+            <p className="alert" role="alert">
+              <span className="mark" aria-hidden="true" />
+              <span>{m.error}</span>
+              <button type="button" className="link" onClick={m.dismissError}>
+                Dismiss
+              </button>
+            </p>
+          )}
+        </main>
+      )}
       {reviewing && summary && (
         <RemovalReview
           scan={summary.scan}
@@ -213,6 +252,10 @@ export default function App() {
           onClose={() => setReviewing(false)}
           onMoved={m.moved}
           onPutBack={m.putBackLast}
+          onOpenHolding={() => {
+            setReviewing(false);
+            setHolding(true);
+          }}
           onError={m.report}
         />
       )}

@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { formatBytes, formatCount, formatTogether, share } from "../format";
-import { CATEGORIES, CATEGORY_LABEL, type Drive, type Reconciliation, type ScanProgress, type ScanRoot } from "../types";
+import { countOf, formatBytes, formatCount, formatTogether, share } from "../format";
+import { CATEGORIES, CATEGORY_LABEL, type Drive, type HeldList, type Reconciliation, type ScanProgress, type ScanRoot } from "../types";
 import type { Picture } from "../useMemoger";
+import { HoldingNotes, type Notes } from "./HoldingNotes";
 
 interface Props {
   drives: Drive[];
@@ -13,6 +14,12 @@ interface Props {
   /** Folders that refused access. Listed here for a scan of one folder. */
   unreadable: string[];
   error: string | null;
+  held: HeldList | null;
+  notes: Notes;
+  /** Something was moved since the scan, so its sizes are from before. */
+  stale: boolean;
+  onOpenHolding: () => void;
+  onScanAgain: () => void;
   onScan: (root: ScanRoot) => void;
   onCancel: () => void;
   onDismissError: () => void;
@@ -226,8 +233,9 @@ function Headline({ picture, progress, scanning }: Pick<Props, "progress" | "sca
 
 export function TopStrip(props: Props) {
   const { drives, picture, progress, scanning, reconciliation, unreadable, error, onScan, onCancel, onDismissError } = props;
+  const { held, notes, stale, onOpenHolding, onScanAgain } = props;
   return (
-    <header className="top">
+    <section className="top" aria-label="The drive">
       <div className="top-row">
         {picture ? (
           <Headline picture={picture} progress={progress} scanning={scanning} />
@@ -257,6 +265,27 @@ export function TopStrip(props: Props) {
       {!scanning && reconciliation && <UsedSpaceCheck check={reconciliation} />}
       {!scanning && picture && !picture.wholeDrive && <FolderScanNote unreadable={unreadable} />}
 
+      {held !== null && held.items.length > 0 && (
+        <div className="waiting">
+          <p>
+            Holding area: {countOf(held.items.length, "item")}, about <b className="fig">{formatBytes(held.frees)}</b>. The space
+            comes back when you delete them for good.
+          </p>
+          <button type="button" className="link" onClick={onOpenHolding}>
+            Open holding area
+          </button>
+        </div>
+      )}
+      {!scanning && stale && (
+        <div className="waiting">
+          <p>Sizes are from before you moved things. Scan again to update them.</p>
+          <button type="button" className="link" onClick={onScanAgain}>
+            Scan again
+          </button>
+        </div>
+      )}
+      <HoldingNotes {...notes} />
+
       {error && (
         <p className="alert" role="alert">
           <span className="mark" aria-hidden="true" />
@@ -266,6 +295,6 @@ export function TopStrip(props: Props) {
           </button>
         </p>
       )}
-    </header>
+    </section>
   );
 }

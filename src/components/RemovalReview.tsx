@@ -13,6 +13,7 @@ interface Props {
   onMoved: (results: RemovalResult[]) => void;
   /** Puts back what the move just took. */
   onPutBack: () => Promise<RestoreResult[]>;
+  onOpenHolding: () => void;
   onError: (error: unknown) => void;
 }
 
@@ -62,7 +63,7 @@ const RESULT_SHAPE = {
  * What is about to be moved, why, and what cannot be; then, in the same dialog, what became of
  * each item. Nothing moves before its button is pressed.
  */
-export function RemovalReview({ scan, nodes, onClose, onMoved, onPutBack, onError }: Props) {
+export function RemovalReview({ scan, nodes, onClose, onMoved, onPutBack, onOpenHolding, onError }: Props) {
   // The list as it was when the dialog opened: a move takes items off it.
   const [asked] = useState(nodes);
   const [review, setReview] = useState<Review | null>(null);
@@ -135,7 +136,7 @@ export function RemovalReview({ scan, nodes, onClose, onMoved, onPutBack, onErro
                       {returned?.kind === "restored" && "Put back where it was."}
                       {returned?.kind === "blocked" && (
                         <>
-                          <b>Not put back, still in the holding area.</b> {returned.why}
+                          <b>Not put back.</b> {returned.why}
                         </>
                       )}
                     </p>
@@ -166,6 +167,9 @@ export function RemovalReview({ scan, nodes, onClose, onMoved, onPutBack, onErro
             </button>
           )}
           <span className="spring" />
+          <button type="button" className="button secondary" disabled={busy} onClick={onOpenHolding}>
+            Open holding area
+          </button>
           <button type="button" className="button" disabled={busy} onClick={close}>
             Done
           </button>

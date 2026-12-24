@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "./api";
-import type { AppError, Drive, HeldRef, ItemRef, Query, RemovalResult, ScanProgress, ScanRoot, Summary } from "./types";
+import type { AppError, Drive, HeldList, HeldRef, ItemRef, Query, RemovalResult, ScanProgress, ScanRoot, Summary } from "./types";
 
 const PAGE = 200;
 
@@ -98,6 +98,9 @@ export function useMemoger() {
   const [basketFrees, setBasketFrees] = useState<number | null>(null);
   /** What the last removal moved and nobody has put back since. */
   const [lastMoved, setLastMoved] = useState<HeldRef[]>([]);
+  const [held, setHeld] = useState<HeldList | null>(null);
+  /** What interrupted runs were settled as. The Rust side tells it once, so it is kept until dismissed. */
+  const [settled, setSettled] = useState<HeldList["settled"]>([]);
 
   /** Loads the current scan and puts the list back at its top. */
   const reload = useCallback(async () => {
@@ -125,11 +128,22 @@ export function useMemoger() {
     [reload],
   );
 
+  const refreshHeld = useCallback(async () => {
+    try {
+      const list = await api.listHeld();
+      setHeld(list);
+      setSettled((before) => [...before, ...list.settled]);
+    } catch (error) {
+      report(error);
+    }
+  }, [report]);
+
   useEffect(() => {
+    void refreshHeld();
     api.listDrives().then(setDrives, report);
     // The Rust side keeps its scan when only the window reloads.
     reload().catch(report);
-  }, [reload, report]);
+  }, [reload, report, refreshHeld]);
 
   const scan = summary?.scan;
   useEffect(() => {
@@ -145,15 +159,26 @@ export function useMemoger() {
     };
   }, [scan, basket, report]);
 
-  /** Something was moved or put back: the same scan and the same place in the list, read again. */
+  /** Something was moved, put back or deleted: the same scan and the same place in the list, read again. */
   const refresh = useCallback(async () => {
+    await refreshHeld();
     try {
       setSummary(await api.getSummary());
       setQuery((query) => ({ ...query }));
     } catch (error) {
-      report(error);
+      // Things can be put back before anything was scanned.
+      if ((error as Partial<AppError> | null)?.kind !== "noScan") report(error);
     }
-  }, [report]);
+  }, [report, refreshHeld]);
+
+  /** After the holding-area screen put back or deleted these. */
+  const left = useCallback(
+    async (gone: HeldRef[]) => {
+      setLastMoved((now) => now.filter((ref) => !gone.some((at) => at.drive === ref.drive && at.id === ref.id)));
+      await refresh();
+    },
+    [refresh],
+  );
 
   /** After a removal. What was only in the way stays on the list, to be tried again. */
   const moved = useCallback(
@@ -214,6 +239,10 @@ export function useMemoger() {
     moved,
     lastMoved,
     putBackLast,
+    held,
+    settled,
+    dismissSettled: useCallback(() => setSettled([]), []),
+    left,
     startScan,
     cancelScan,
     report,

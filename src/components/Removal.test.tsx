@@ -285,3 +285,14 @@ it("tells when the review itself is refused", async () => {
   expect((await screen.findByRole("alert")).textContent).toContain("administrator");
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+it("opens the holding area from the results", async () => {
+  mocked.removeItems.mockResolvedValue([{ kind: "moved", node: 1, held: held(7) }]);
+  await openReview(1);
+  const asked = mocked.listHeld.mock.calls.length;
+  await userEvent.click(moveButton());
+  await userEvent.click(await screen.findByRole("button", { name: "Open holding area" }));
+  await screen.findByRole("region", { name: "Holding area" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(mocked.listHeld.mock.calls.length).toBeGreaterThan(asked); // it was read again after the move
+});

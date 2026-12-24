@@ -26,7 +26,7 @@ export function Dialog({ title, onClose, initialFocus, role = "dialog", classNam
 
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
-    const behind = document.querySelector("main");
+    const behind = document.querySelector("main:not([hidden])");
     behind?.setAttribute("inert", "");
     (initialFocus?.current ?? box.current)?.focus();
     return () => {

@@ -106,6 +106,7 @@ beforeEach(() => {
   mocked.openInExplorer.mockResolvedValue(undefined);
   mocked.reviewRemoval.mockResolvedValue({ safe: [], review: [], refused: [], frees: 0, holding: "C:\\Memoger Holding" });
   mocked.startScan.mockReturnValue(new Promise(() => {}));
+  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [] });
   mocked.isWindowMaximized.mockResolvedValue(false);
 });
 

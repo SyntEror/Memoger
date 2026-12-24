@@ -54,6 +54,7 @@ beforeEach(() => {
   mocked.getSummary.mockRejectedValue({ kind: "noScan" });
   mocked.queryRows.mockResolvedValue({ total: 0, rows: [] });
   mocked.cancelScan.mockResolvedValue(undefined);
+  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [] });
   mocked.isWindowMaximized.mockResolvedValue(false);
   mocked.appVersion.mockResolvedValue("0.1.0");
 });

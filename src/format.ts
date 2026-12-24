@@ -32,6 +32,13 @@ export function formatDate(ms: number): string {
   return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
+/** The same with the time: "23 Dec 2026, 09:05". */
+export function formatWhen(ms: number): string {
+  const d = new Date(ms);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return ms <= 0 ? "" : `${formatDate(ms)}, ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
 export function formatCount(n: number): string {
   return n.toLocaleString("en-US");
 }
