@@ -116,6 +116,7 @@ pub struct Rule {
     /// Shown to the owner. May hold `{owner}` and `{program}`.
     pub reason: &'static str,
     /// Safe only: how it comes back and what that costs. May hold `{owner}`, `{command}`, `{folder}`.
+    /// A command to type stands between backticks.
     pub comes_back: &'static str,
     /// Keep only: the Windows place that removes it properly.
     pub place: Option<Place>,
@@ -249,7 +250,7 @@ pub const RULES: &[Rule] = &[
         RuleId::NodeModules,
         "node_modules with package.json beside it, and a lockfile or git.",
         "Installed packages of a project. Nothing in it is written by hand.",
-        "`{command}` in {folder} brings it back. Needs internet unless the packages are still in the local store.",
+        "{command} in {folder} brings it back. Needs internet unless the packages are still in the local store.",
     ),
     safe(
         RuleId::CargoTarget,

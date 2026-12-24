@@ -205,6 +205,9 @@ pub(crate) struct Dir {
     /// Filled in by `frees::sum_up`: see `NodeInfo::frees` and `NodeInfo::reclaimable`.
     pub(crate) frees: u64,
     pub(crate) reclaimable: u64,
+    /// The first thing inside, at any depth, that must be kept, or `NONE`. Filled in by
+    /// `verdict::judge`.
+    pub(crate) kept: u32,
     pub(crate) ctx: Ctx,
 }
 
@@ -256,7 +259,7 @@ pub(crate) struct Arena {
     /// project, in id order: they cost no folder its verdict. Filled in by `verdict::judge`.
     pub(crate) excused_links: Vec<u32>,
     pub(crate) owners: Vec<Owner>,
-    unreadable: Vec<u32>,
+    pub(crate) unreadable: Vec<u32>,
     /// Each project's owner and the folder it starts at, in owner order. A project is its own
     /// owner even when another has the same name; `finish` tells those apart.
     project_roots: Vec<(u32, u32)>,
@@ -852,7 +855,7 @@ impl IndexBuilder {
     fn push_dir(&mut self, node: u32, ctx: Ctx) {
         self.arena.nodes[node as usize].dir = self.arena.dirs.len() as u32;
         let (children, category_bytes) = (Vec::new(), [0; Category::COUNT]);
-        self.arena.dirs.push(Dir { children, category_bytes, item_count: 0, frees: 0, reclaimable: 0, ctx });
+        self.arena.dirs.push(Dir { children, category_bytes, item_count: 0, frees: 0, reclaimable: 0, kept: NONE, ctx });
     }
 }
 

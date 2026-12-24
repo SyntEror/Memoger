@@ -52,10 +52,21 @@ pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
     arena.rules = rules;
     stop_folders_holding_something_unsafe(arena);
     stop_folders_a_link_points_into(arena);
+    // Which folders hold something that must be kept. From the end, so each folder is told
+    // before the folder around it, and ends up with the first such thing in scan order.
+    for id in (1..count as u32).rev() {
+        let node = &arena.nodes[id as usize];
+        let keep = RuleId::from_u8(arena.rules[id as usize]).verdict() == Verdict::Keep;
+        let kept = if keep { id } else if node.dir != NONE { arena.dirs[node.dir as usize].kept } else { NONE };
+        if kept != NONE {
+            let above = arena.nodes[node.parent as usize].dir as usize;
+            arena.dirs[above].kept = kept;
+        }
+    }
 }
 
 /// What a folder's listing says, from the names in it.
-fn markers(arena: &Arena, dir: u32) -> Markers {
+pub(crate) fn markers(arena: &Arena, dir: u32) -> Markers {
     let entries = arena.children(dir).iter();
     Markers::from_names(entries.map(|c| (arena.name(c.0), arena.nodes[c.0 as usize].kind() == NodeKind::Dir)))
 }

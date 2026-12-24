@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::index::{Arena, Index, NONE, NodeId, NodeKind};
 use crate::rules::{RuleId, Verdict};
+use crate::zone::OwnerKind;
 
 /// Fills in, for every folder, what removing it alone gives back and how much of that is Safe.
 /// `IndexBuilder::finish` calls it after the verdicts are settled.
@@ -171,8 +172,9 @@ fn shared_with_within(index: &Index, id: NodeId, limit: usize) -> (Vec<SharedPla
             }
         }
     }
-    // An owner and a folder can carry the same name: one line for both.
-    let mut by_label: HashMap<String, u64> = HashMap::new();
+    // An owner and a folder can carry the same name: one line for both. The flag says it is
+    // not a package store: of places with as many bytes, the store explains the sharing best.
+    let mut by_label: HashMap<String, (u64, bool)> = HashMap::new();
     for ((owner, top), bytes) in by_place {
         let label = match owner.checked_sub(1) {
             Some(owner) => arena.owners[owner as usize].name.clone(),
@@ -180,12 +182,14 @@ fn shared_with_within(index: &Index, id: NodeId, limit: usize) -> (Vec<SharedPla
             // A file that sits in the scan's root itself.
             None => arena.root_path.to_string_lossy().into_owned(),
         };
-        *by_label.entry(label).or_default() += bytes;
+        let place = by_label.entry(label).or_insert((0, true));
+        place.0 += bytes;
+        place.1 &= owner.checked_sub(1).is_none_or(|at| arena.owners[at as usize].kind != OwnerKind::ToolCache);
     }
-    let mut places: Vec<SharedPlace> = by_label.into_iter().map(|(label, bytes)| SharedPlace { label, bytes }).collect();
-    places.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
+    let mut places: Vec<(String, (u64, bool))> = by_label.into_iter().collect();
+    places.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.1.1.cmp(&b.1.1)).then_with(|| a.0.cmp(&b.0)));
     places.truncate(5);
-    (places, partial)
+    (places.into_iter().map(|(label, (bytes, _))| SharedPlace { label, bytes }).collect(), partial)
 }
 
 #[cfg(test)]
@@ -385,9 +389,9 @@ mod tests {
     fn shared_content_names_the_other_places() {
         let i = store_and_two_projects();
         let place = |label: &str, bytes| SharedPlace { label: label.into(), bytes };
-        // Largest first; places of the same size in name order.
-        assert_eq!(shared_with(&i, id(&i, r"C:\p1\node_modules")), (vec![place("p2", 100), place("pnpm store", 100)], false));
-        assert_eq!(shared_with(&i, id(&i, r"C:\p1\node_modules\f")), (vec![place("p2", 100), place("pnpm store", 100)], false));
+        // Largest first; of places of the same size the package store, then by name.
+        assert_eq!(shared_with(&i, id(&i, r"C:\p1\node_modules")), (vec![place("pnpm store", 100), place("p2", 100)], false));
+        assert_eq!(shared_with(&i, id(&i, r"C:\p1\node_modules\f")), (vec![place("pnpm store", 100), place("p2", 100)], false));
         assert_eq!(shared_with(&i, id(&i, r"C:\s")), (vec![place("p1", 100), place("p2", 100)], false));
         assert_eq!(shared_with(&i, i.root()), (vec![], false), "every name is inside the drive");
         assert_eq!(shared_with(&i, id(&i, r"C:\p1\package.json")), (vec![], false));
