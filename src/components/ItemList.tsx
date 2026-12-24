@@ -1,8 +1,9 @@
 import { type KeyboardEvent, type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import * as api from "../api";
 import { formatBytes, formatCount, formatDate } from "../format";
-import { CATEGORY_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type NodeKind, type Query, type Row, type Scope, type Sort } from "../types";
+import { CATEGORY_LABEL, VERDICT_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type NodeKind, type Query, type Row, type Scope, type Sort, type Verdict } from "../types";
 import { GROUP_LABEL, ListControls, VIEW_LABEL, type View } from "./ListControls";
+import { PickedMark, VerdictMark } from "./VerdictMark";
 import { VirtualList } from "./VirtualList";
 
 const PAGE = 200;
@@ -24,6 +25,7 @@ const SHORT_CATEGORY: Record<Category, string> = {
   documents: "Docs",
   archives: "Archives",
   other: "Other",
+  holding: "Held",
 };
 
 const AGE_LABEL: Record<AgeBand, string> = {
@@ -34,11 +36,12 @@ const AGE_LABEL: Record<AgeBand, string> = {
 };
 
 /** The filter a group row's key goes into when the group is opened. */
-const GROUP_FILTER: Record<GroupBy, "category" | "owner" | "fileType" | "ageBand"> = {
+const GROUP_FILTER: Record<GroupBy, keyof Filter & GroupBy> = {
   category: "category",
   owner: "owner",
   fileType: "fileType",
   ageBand: "ageBand",
+  verdict: "verdict",
 };
 
 /** One step of the way down: a folder that was opened, or a group. */
@@ -53,6 +56,7 @@ interface Level {
 
 function groupLabel(by: GroupBy, row: Extract<Row, { row: "group" }>): string {
   if (by === "category") return CATEGORY_LABEL[row.key as Category] ?? row.label;
+  if (by === "verdict") return VERDICT_LABEL[row.key as Verdict] ?? row.label;
   if (by === "ageBand") return AGE_LABEL[row.key as AgeBand] ?? row.label;
   return row.label;
 }
@@ -77,6 +81,8 @@ export interface ListHandle {
   canGoUp: boolean;
   /** What the selected row is. Null for a group, and when no row is selected. */
   selectedKind: NodeKind | null;
+  /** Whether the selected row may go on the removal list, or is on it and may come off. */
+  canToggle: boolean;
   changeView: (view: View) => void;
   changeSort: (sort: Sort, descending: boolean) => void;
   goUp: () => void;
@@ -90,12 +96,17 @@ interface Props {
   query: Query;
   setQuery: (query: Query) => void;
   onSelect: (item: ItemRef | null) => void;
+  /** The removal list, and adding to it or taking off. */
+  basket: number[];
+  onToggle: (node: number) => void;
+  /** Off while Memoger runs as administrator. */
+  removal: boolean;
   onError: (error: unknown) => void;
   handle?: Ref<ListHandle>;
 }
 
 /** The ranked list: its controls, the way down into folders and groups, and the rows. */
-export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query, setQuery, onSelect, onError, handle }: Props) {
+export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query, setQuery, onSelect, basket, onToggle, removal, onError, handle }: Props) {
   const [view, setView] = useState<View>("folders");
   const [groupBy, setGroupBy] = useState<GroupBy>("category");
   const [levels, setLevels] = useState<Level[]>([{ scope: query.scope, label: rootLabel, index: 0 }]);
@@ -151,9 +162,22 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
     onSelect(activeNode === null ? null : { scan, node: activeNode });
   }, [activeNode, scan, onSelect]);
 
+  /** Among the topmost Safe items what a row frees leads, and its size stands in the other column. */
+  const leadsWithFrees = query.scope.kind === "roots";
+  const figures = (row: Row): [lead: number, other: number] => {
+    if (row.row === "group") return [row.diskSize, 0];
+    return leadsWithFrees ? [row.reclaimable, row.diskSize] : [row.diskSize, row.reclaimable];
+  };
+
   /** Bars compare rows with each other: the largest row seen so far fills the bar. */
   let largest = 0;
-  for (const rows of book.pages.values()) for (const row of rows) largest = Math.max(largest, row.diskSize);
+  for (const rows of book.pages.values()) for (const row of rows) largest = Math.max(largest, figures(row)[0]);
+
+  // A folder that holds something to keep looks like any other here. The review says so.
+  const canToggle =
+    activeRow?.row === "item" &&
+    (basket.includes(activeRow.id) ||
+      (removal && activeRow.verdict !== "keep" && activeRow.kind !== "link" && !activeRow.unreadable && !activeRow.gone));
 
   // ---- moving around -------------------------------------------------------------------
 
@@ -173,6 +197,13 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
       startAt(next, { kind: "groups", by }, `By ${GROUP_LABEL[by].toLowerCase()}`);
     } else if (next === "biggest") {
       startAt(next, { kind: "files" }, VIEW_LABEL[next], { sort: "size", descending: true });
+    } else if (next === "safe") {
+      const { category, text } = query.filter;
+      startAt(next, { kind: "roots", verdict: "safe" }, VIEW_LABEL[next], {
+        sort: "reclaimable",
+        descending: true,
+        filter: { category, text },
+      });
     } else {
       startAt(next, { kind: "files" }, VIEW_LABEL[next]);
     }
@@ -210,11 +241,19 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
   const changeFilter = useCallback(
     (patch: Partial<Filter>) => {
       const filter = { ...query.filter, ...patch };
-      const needsFiles = [filter.owner, filter.fileType, filter.ageBand, filter.minSize, filter.created, filter.modified].some(
-        (value) => value != null,
-      );
+      const needsFiles = [
+        filter.owner,
+        filter.fileType,
+        filter.ageBand,
+        filter.minSize,
+        filter.created,
+        filter.modified,
+        filter.verdict,
+      ].some((value) => value != null);
+      // Leaving Safe to remove for a filter it cannot answer keeps to what is safe.
+      if (view === "safe" && !("verdict" in patch) && needsFiles) filter.verdict = "safe";
       setActive(0);
-      if (view === "folders" && needsFiles) {
+      if ((view === "folders" && needsFiles) || (view === "safe" && (needsFiles || "verdict" in patch))) {
         setView("files");
         setLevels([{ scope: { kind: "files" }, label: VIEW_LABEL.files, index: 0 }]);
         setQuery({ ...query, scope: { kind: "files" }, filter, offset: 0 });
@@ -242,6 +281,7 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
     view,
     canGoUp: levels.length > 1,
     selectedKind: activeRow?.row === "item" ? activeRow.kind : null,
+    canToggle,
     changeView,
     changeSort,
     goUp: () => backTo(levels.length - 2),
@@ -260,6 +300,7 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
       ArrowRight: () => open(activeRow, active),
       Backspace: () => backTo(levels.length - 2),
       ArrowLeft: () => backTo(levels.length - 2),
+      " ": () => canToggle && activeNode !== null && onToggle(activeNode),
     };
     const move = moves[event.key];
     if (!move) return;
@@ -294,12 +335,13 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
         </div>
       );
     }
+    const [lead, other] = figures(row);
     const size = (
       <span className="cell-size">
         <span className="meter">
-          <span style={{ width: `${largest ? (row.diskSize / largest) * 100 : 0}%` }} />
+          <span style={{ width: `${largest ? (lead / largest) * 100 : 0}%` }} />
         </span>
-        <span className="fig">{formatBytes(row.diskSize)}</span>
+        <span className="fig">{formatBytes(lead)}</span>
       </span>
     );
     if (row.row === "group") {
@@ -318,10 +360,15 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
       <div key={index} {...common}>
         {size}
         <span className="cell-name">
+          {basket.includes(row.id) && <PickedMark />}
           <Icon kind={row.kind} />
           <span className="name">{row.name}</span>
           {row.unreadable && <span className="quiet tag">could not be read</span>}
         </span>
+        <span>
+          <VerdictMark verdict={row.verdict} />
+        </span>
+        <span className="fig cell-free">{other > 0 && formatBytes(other)}</span>
         <span className={`cell-category cat-${row.category}`}>
           <span className="key" aria-hidden="true" />
           {SHORT_CATEGORY[row.category]}
@@ -383,11 +430,13 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
       </ListControls>
 
       <div className="cols head" aria-hidden="true">
-        <span className="label">Size on disk</span>
+        <span className="label">{leadsWithFrees ? "Frees" : "Size on disk"}</span>
         <span className="label">Name</span>
         {query.scope.kind !== "groups" && (
           <>
-            <span className="label">Category</span>
+            <span className="label">Verdict</span>
+            <span className="label cell-free">{leadsWithFrees ? "Size on disk" : "Safe to free"}</span>
+            <span className="label cell-category">Category</span>
             <span className="label cell-owner">Belongs to</span>
             <span className="label">Modified</span>
             <span className="label col-created">Created</span>

@@ -69,6 +69,8 @@
   --cat-documents: #1757ac; --on-documents: #ffffff;
   --cat-archives: #ec4647; --on-archives: #0b0b0b;
   --cat-other: #aab3bd; --on-other: #0b0b0b;
+  /* Not one of the twelve: what Memoger holds, in its own ink. */
+  --cat-holding: #14171a; --on-holding: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -101,5 +103,6 @@
     --cat-documents: #2370cd; --on-documents: #ffffff;
     --cat-archives: #eb6263; --on-archives: #0b0b0b;
     --cat-other: #4d545d; --on-other: #ffffff;
+    --cat-holding: #eceef0; --on-holding: #0b0b0b;
   }
 }

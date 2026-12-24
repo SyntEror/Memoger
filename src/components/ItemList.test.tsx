@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as api from "../api";
 import App from "../App";
-import type { NodeInfo, Query, Row, Summary } from "../types";
+import type { Explanation, NodeInfo, Query, Row, Summary } from "../types";
 
 vi.mock("../api");
 const mocked = vi.mocked(api);
@@ -14,12 +14,14 @@ function summary(part: Partial<Summary> = {}): Summary {
     root: "C:\\",
     rootNode: 0,
     wholeDrive: true,
-    totals: { files: 5, dirs: 2, diskBytes: 900, categoryBytes: new Array(12).fill(0), topLevel: [] },
+    totals: { files: 5, dirs: 2, diskBytes: 900, categoryBytes: new Array(13).fill(0), topLevel: [] },
     reconciliation: { used: 1000, scanned: 900, unaccounted: 100, unreadable: [] },
     unreadable: [],
     driveTotal: 2000,
     driveFree: 1000,
     lastAccessRecorded: true,
+    stale: false,
+    elevated: false,
     ...part,
   };
 }
@@ -42,8 +44,38 @@ function item(id: number, part: Partial<NodeInfo> = {}): Row {
     shared: false,
     unreadable: false,
     linkTarget: null,
+    verdict: "review",
+    frees: 100_000 - id,
+    reclaimable: 0,
+    gone: false,
     ...part,
   };
+}
+
+const plain: Explanation = {
+  verdict: "review",
+  rule: "default",
+  reason: "Nothing on this PC says what this is.",
+  proof: [],
+  comesBack: null,
+  place: null,
+  ownerEvidence: null,
+  frees: 0,
+  sharedWith: [],
+  sharedPartial: false,
+  linksIn: [],
+  linksInTotal: 0,
+  cannotRemove: null,
+};
+
+/** Every item asked about is this one. */
+function detail(info: Partial<NodeInfo>, explanation: Partial<Explanation>) {
+  mocked.getItem.mockImplementation(async (ref) => ({
+    info: { ...(item(ref.node, info) as NodeInfo) },
+    path: `C:\\item-${ref.node}`,
+    categoryBytes: new Array(13).fill(0),
+    explanation: { ...plain, ...explanation },
+  }));
 }
 
 /** Answers every query with `total` rows made by `make`, paged as asked. */
@@ -68,7 +100,8 @@ beforeEach(() => {
   mocked.getItem.mockImplementation(async (ref) => ({
     info: { ...(item(ref.node, { kind: "dir" }) as NodeInfo), name: `item-${ref.node}` },
     path: `C:\\item-${ref.node}`,
-    categoryBytes: new Array(12).fill(0),
+    categoryBytes: new Array(13).fill(0),
+    explanation: plain,
   }));
   mocked.openInExplorer.mockResolvedValue(undefined);
   mocked.startScan.mockReturnValue(new Promise(() => {}));
@@ -270,7 +303,7 @@ it("removing the filter a group set goes back to the groups", async () => {
 it("says when a folder could not be read", async () => {
   const locked = item(1, { kind: "dir", name: "locked", diskSize: 0, itemCount: 0, unreadable: true });
   serve(1, () => locked);
-  mocked.getItem.mockResolvedValue({ info: locked as NodeInfo, path: "C:\\locked", categoryBytes: new Array(12).fill(0) });
+  mocked.getItem.mockResolvedValue({ info: locked as NodeInfo, path: "C:\\locked", categoryBytes: new Array(13).fill(0), explanation: plain });
   render(<App />);
   await screen.findByText("C:\\locked");
   within(screen.getByRole("listbox")).getByText(/could not be read/i);
@@ -394,4 +427,163 @@ it("scans only the selected folder from the File menu, and not a file", async ()
   file = await openMenu("File");
   await userEvent.click(entry());
   expect(mocked.startScan).toHaveBeenCalledWith({ kind: "folder", item: { scan: 1, node: 1 } }, expect.any(Function));
+});
+
+// ---- verdicts ------------------------------------------------------------------------
+
+const panel = () => screen.getByRole("complementary", { name: "Details" });
+const addButton = () => screen.findByRole("button", { name: "Add to removal list" });
+
+it("shows each row's verdict as a word, not only a colour", async () => {
+  serve(3, (i) => item(i + 1, { verdict: (["safe", "review", "keep"] as const)[i] }));
+  render(<App />);
+  await screen.findByText("item-1");
+  ["Safe", "Review", "Keep"].forEach((word, i) => within(rows()[i]).getByText(word));
+});
+
+it("offers Safe to remove, largest saving first", async () => {
+  serve(2, (i) => item(i + 1, { verdict: "safe", diskSize: 5000, reclaimable: 700 }));
+  render(<App />);
+  await screen.findByText("item-1");
+  await userEvent.click(screen.getByRole("button", { name: "Safe to remove" }));
+  await waitFor(() =>
+    expect(lastQuery()).toMatchObject({ scope: { kind: "roots", verdict: "safe" }, sort: "reclaimable", descending: true }),
+  );
+  screen.getByText("Frees");
+  await waitFor(() => within(rows()[0]).getByText("700 B")); // what it frees leads the row, not its size
+  // A filter this view does not know leaves it for the files that are safe.
+  await userEvent.selectOptions(screen.getByLabelText("Minimum size"), "100 MB or more");
+  await waitFor(() => expect(lastQuery()).toMatchObject({ scope: { kind: "files" }, filter: { verdict: "safe" } }));
+});
+
+it("filters by verdict", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  await userEvent.selectOptions(screen.getByLabelText("Verdict"), "Review");
+  await waitFor(() => expect(lastQuery()).toMatchObject({ scope: { kind: "files" }, filter: { verdict: "review" } }));
+});
+
+it("groups by verdict and opens a group as a filter", async () => {
+  serve(1, (i, query) =>
+    query.scope.kind === "groups" ? { row: "group", key: "safe", label: "safe", diskSize: 10, count: 1 } : item(i + 1),
+  );
+  render(<App />);
+  await screen.findByText("item-1");
+  await userEvent.click(screen.getByRole("button", { name: "Grouped" }));
+  await userEvent.selectOptions(screen.getByLabelText("Group by"), "Verdict");
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "groups", by: "verdict" }));
+  await waitFor(() => expect(selectedName()).toContain("Safe"));
+  await userEvent.dblClick(rows()[0]);
+  await waitFor(() => expect(lastQuery()).toMatchObject({ scope: { kind: "files" }, filter: { verdict: "safe" } }));
+});
+
+it("sorts by what is safe to free", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  await userEvent.selectOptions(screen.getByLabelText("Sort by"), "Safe to free");
+  await waitFor(() => expect(lastQuery().sort).toBe("reclaimable"));
+});
+
+it("explains the verdict with the reason, the proof and the way back", async () => {
+  serve(1, folders);
+  detail({ kind: "dir", verdict: "safe" }, {
+    verdict: "safe",
+    reason: "Installed packages of a project.",
+    proof: ["package.json is beside it, in C:\\code\\app."],
+    comesBack: "`pnpm install` in C:\\code\\app brings it back.",
+  });
+  render(<App />);
+  await screen.findByText("Installed packages of a project.");
+  screen.getByText("package.json is beside it, in C:\\code\\app.");
+  expect(screen.getByText("pnpm install").tagName).toBe("CODE");
+  screen.getByText(/brings it back/);
+});
+
+it("says where the owner comes from", async () => {
+  serve(1, folders);
+  detail({ owner: { name: "app", kind: "project", confirmed: true } }, { ownerEvidence: "C:\\code\\app holds package.json." });
+  render(<App />);
+  await screen.findByText("C:\\code\\app holds package.json.");
+});
+
+it("a Keep item cannot be added and offers the right place", async () => {
+  serve(1, (i) => item(i + 1, { verdict: "keep" }));
+  mocked.openPlace.mockResolvedValue(undefined);
+  detail({ verdict: "keep" }, { verdict: "keep", reason: "Quest is installed here.", place: "installedApps", cannotRemove: "Uninstall it instead." });
+  render(<App />);
+  expect(((await addButton()) as HTMLButtonElement).disabled).toBe(true);
+  screen.getByText("Uninstall it instead.");
+  await userEvent.click(screen.getByRole("button", { name: "Open Installed apps" }));
+  expect(mocked.openPlace).toHaveBeenCalledWith("installedApps");
+  act(() => screen.getByRole("listbox").focus());
+  await userEvent.keyboard(" ");
+  expect(within(rows()[0]).queryByRole("img", { name: "On the removal list" })).toBeNull();
+});
+
+it("says what removing it alone frees when its files are shared", async () => {
+  serve(1, folders);
+  detail({ frees: 0, diskSize: 100 }, { frees: 0, sharedWith: [{ label: "pnpm store", bytes: 100 }] });
+  render(<App />);
+  const line = (await screen.findByText(/pnpm store/)).closest("dd") as HTMLElement;
+  expect(line.textContent).toContain("0 B of 100 B");
+});
+
+it("lists the links that point at the item", async () => {
+  serve(1, folders);
+  detail({}, { linksIn: ["C:\\other\\j points to C:\\code\\app."], linksInTotal: 7 });
+  render(<App />);
+  await screen.findByText("C:\\other\\j points to C:\\code\\app.");
+  screen.getByText("and 6 more");
+});
+
+it("adds and takes off the removal list from the panel and with Space", async () => {
+  serve(2, (i) => item(i + 1));
+  render(<App />);
+  await userEvent.click(await addButton());
+  const tick = () => within(rows()[0]).queryByRole("img", { name: "On the removal list" });
+  expect(tick()).not.toBeNull();
+  await userEvent.click(await within(panel()).findByRole("button", { name: "Take off removal list" }));
+  expect(tick()).toBeNull();
+  act(() => screen.getByRole("listbox").focus());
+  await userEvent.keyboard(" ");
+  expect(tick()).not.toBeNull();
+  await userEvent.keyboard(" ");
+  expect(tick()).toBeNull();
+});
+
+it("turns removal off when Memoger runs as administrator", async () => {
+  serve(1, folders);
+  mocked.getSummary.mockResolvedValue(summary({ elevated: true }));
+  render(<App />);
+  expect(((await addButton()) as HTMLButtonElement).disabled).toBe(true);
+  screen.getByText("Removal is off while Memoger runs as administrator.");
+});
+
+it("keeps the holding area out of the category tiles", async () => {
+  serve(1, folders);
+  render(<App />);
+  const tiles = await screen.findByRole("group", { name: "Categories" });
+  expect(within(tiles).getAllByRole("button")).toHaveLength(12);
+  expect(within(tiles).queryByRole("button", { name: /Holding area/ })).toBeNull();
+});
+
+it("offers its two entries in the menu", async () => {
+  serve(2, (i) => item(i + 1));
+  render(<App />);
+  await addButton();
+  await userEvent.click(within(await openMenu("View")).getByRole("menuitemradio", { name: "Safe to remove" }));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "roots", verdict: "safe" }));
+  await screen.findByText("item-1");
+  await userEvent.click(within(await openMenu("Remove")).getByRole("menuitem", { name: "Add to removal list" }));
+  expect(within(rows()[0]).queryByRole("img", { name: "On the removal list" })).not.toBeNull();
+  within(await openMenu("Remove")).getByRole("menuitem", { name: "Take off removal list" });
+
+  cleanup();
+  serve(0, folders); // nothing to select
+  render(<App />);
+  await screen.findByText(/Nothing here matches/);
+  const add = within(await openMenu("Remove")).getByRole("menuitem", { name: "Add to removal list" });
+  expect(add.getAttribute("aria-disabled")).toBe("true");
 });

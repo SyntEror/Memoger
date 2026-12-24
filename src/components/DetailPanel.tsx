@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import * as api from "../api";
 import { formatBytes, formatCount, formatDate, share } from "../format";
-import { CATEGORIES, CATEGORY_LABEL, type ItemDetail, type ItemRef, type OwnerKind } from "../types";
+import { CATEGORIES, CATEGORY_LABEL, type Explanation, type ItemDetail, type ItemRef, type OwnerKind, type Place, type Verdict } from "../types";
+import { Sentence, VerdictMark } from "./VerdictMark";
 
 export const OWNER_KIND: Record<OwnerKind, string> = {
   windows: "Windows",
@@ -10,17 +11,84 @@ export const OWNER_KIND: Record<OwnerKind, string> = {
   project: "Project",
   toolCache: "Tool cache",
   you: "Your files",
+  memoger: "Memoger",
 };
+
+const HEADLINE: Record<Verdict, string> = {
+  safe: "Safe to remove",
+  review: "The app cannot vouch for this",
+  keep: "Must be kept",
+};
+
+const PLACE: Record<Place, string> = {
+  installedApps: "Open Installed apps",
+  storage: "Open Storage settings",
+  recycleBin: "Open Recycle Bin",
+};
+
+/** The verdict with everything it rests on. */
+function VerdictBlock({ explanation, onError }: { explanation: Explanation; onError: (error: unknown) => void }) {
+  const { verdict, reason, proof, comesBack, place, linksIn, linksInTotal } = explanation;
+  return (
+    <section className={`why why-${verdict}`} aria-label="Why this verdict">
+      <p className="why-head">
+        <VerdictMark verdict={verdict} /> <b>{HEADLINE[verdict]}</b>
+      </p>
+      <p>
+        <Sentence text={reason} />
+      </p>
+      {proof.length > 0 && (
+        <div>
+          <h3 className="label">How Memoger knows</h3>
+          <ul>
+            {proof.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {comesBack && (
+        <div>
+          <h3 className="label">How it comes back</h3>
+          <p>
+            <Sentence text={comesBack} />
+          </p>
+        </div>
+      )}
+      {linksIn.length > 0 && (
+        <div>
+          <h3 className="label">Links that point here</h3>
+          <ul>
+            {linksIn.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+            {linksInTotal > linksIn.length && <li className="quiet">and {formatCount(linksInTotal - linksIn.length)} more</li>}
+          </ul>
+        </div>
+      )}
+      {place && (
+        <button type="button" className="button secondary" onClick={() => api.openPlace(place).catch(onError)}>
+          {PLACE[place]}
+        </button>
+      )}
+    </section>
+  );
+}
 
 interface Props {
   selected: ItemRef | null;
   lastAccessRecorded: boolean;
+  /** The removal list, and adding to it or taking off. */
+  basket: number[];
+  onToggle: (node: number) => void;
+  /** Off while Memoger runs as administrator. */
+  removal: boolean;
   onScanFolder: (item: ItemRef) => void;
   onError: (error: unknown) => void;
 }
 
 /** Everything known about the selected row, and the way out to File Explorer. */
-export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onError }: Props) {
+export function DetailPanel({ selected, lastAccessRecorded, basket, onToggle, removal, onScanFolder, onError }: Props) {
   // What is on screen, with the item it describes. The panel keeps showing it until the next
   // one has loaded, so its buttons act on this item and never on the row just selected.
   const [shown, setShown] = useState<{ item: ItemRef; detail: ItemDetail } | null>(null);
@@ -49,7 +117,9 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
   }
 
   const { item, detail } = shown;
-  const { info, path, categoryBytes } = detail;
+  const { info, path, categoryBytes, explanation } = detail;
+  const picked = basket.includes(item.node);
+  const whyNot = explanation.cannotRemove ?? (removal ? null : "Removal is off while Memoger runs as administrator.");
   const inside = CATEGORIES.map((category, i) => ({ category, bytes: categoryBytes[i] ?? 0 }))
     .filter((part) => part.bytes > 0)
     .sort((a, b) => b.bytes - a.bytes);
@@ -67,6 +137,24 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
           <button type="button" className="button" onClick={() => onScanFolder(item)}>
             Scan only this folder
           </button>
+        )}
+      </div>
+
+      <VerdictBlock explanation={explanation} onError={onError} />
+      <div className="detail-actions">
+        <button
+          type="button"
+          className="button"
+          disabled={!picked && whyNot !== null}
+          aria-describedby={whyNot ? "why-not" : undefined}
+          onClick={() => onToggle(item.node)}
+        >
+          {picked ? "Take off removal list" : "Add to removal list"}
+        </button>
+        {whyNot && (
+          <p id="why-not" className="quiet">
+            {whyNot}
+          </p>
         )}
       </div>
 
@@ -91,6 +179,20 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
           </>
         )}
 
+        {info.kind !== "link" && !info.unreadable && explanation.frees !== info.diskSize && (
+          <>
+            <dt className="label">Removing it alone frees</dt>
+            <dd>
+              <b className="fig">{formatBytes(explanation.frees)}</b> of {formatBytes(info.diskSize)}.{" "}
+              {explanation.sharedWith.length > 0
+                ? `The rest is also linked from: ${explanation.sharedWith
+                    .map((place) => `${place.label}, ${formatBytes(place.bytes)}`)
+                    .join("; ")}${explanation.sharedPartial ? "; and other places" : ""}.`
+                : "The rest is also linked from places this scan did not see."}
+            </dd>
+          </>
+        )}
+
         <dt className="label">Category</dt>
         <dd className={`cat-${info.category}`}>
           <span className="key" aria-hidden="true" /> {CATEGORY_LABEL[info.category]}
@@ -107,6 +209,7 @@ export function DetailPanel({ selected, lastAccessRecorded, onScanFolder, onErro
                 · {OWNER_KIND[info.owner.kind]}
                 {!info.owner.confirmed && " · likely, matched by name only"}
               </span>
+              {explanation.ownerEvidence && <p className="quiet">{explanation.ownerEvidence}</p>}
             </>
           ) : (
             <span className="quiet">

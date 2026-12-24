@@ -85,6 +85,16 @@ export default function App() {
         ],
       },
       {
+        label: "Remove",
+        entries: [
+          {
+            label: selected && m.basket.includes(selected.node) ? "Take off removal list" : "Add to removal list",
+            disabled: !selected || !shown.canToggle,
+            onSelect: () => selected && m.toggleBasket(selected.node),
+          },
+        ],
+      },
+      {
         label: "Sort",
         entries: [
           { heading: "Sort by" },
@@ -150,12 +160,18 @@ export default function App() {
                 query={m.query}
                 setQuery={m.setQuery}
                 onSelect={m.select}
+                basket={m.basket}
+                onToggle={m.toggleBasket}
+                removal={!summary.elevated}
                 onError={m.report}
                 handle={list}
               />
               <DetailPanel
                 selected={m.selected}
                 lastAccessRecorded={summary.lastAccessRecorded}
+                basket={m.basket}
+                onToggle={m.toggleBasket}
+                removal={!summary.elevated}
                 onScanFolder={(item) => m.startScan({ kind: "folder", item })}
                 onError={m.report}
               />

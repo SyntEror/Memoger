@@ -1,13 +1,14 @@
 import { type ReactNode, useEffect, useState } from "react";
-import type { Filter, GroupBy, Query, Sort } from "../types";
+import { VERDICT_LABEL, type Filter, type GroupBy, type Query, type Sort, type Verdict } from "../types";
 
-export type View = "folders" | "files" | "biggest" | "grouped";
+export type View = "folders" | "files" | "biggest" | "grouped" | "safe";
 
 export const VIEW_LABEL: Record<View, string> = {
   folders: "Folders",
   files: "All files",
   biggest: "Biggest files",
   grouped: "Grouped",
+  safe: "Safe to remove",
 };
 
 export const GROUP_LABEL: Record<GroupBy, string> = {
@@ -15,6 +16,7 @@ export const GROUP_LABEL: Record<GroupBy, string> = {
   owner: "Owner",
   fileType: "File type",
   ageBand: "Age",
+  verdict: "Verdict",
 };
 
 export const SORT_LABEL: Record<Sort, string> = {
@@ -24,6 +26,7 @@ export const SORT_LABEL: Record<Sort, string> = {
   accessed: "Last opened",
   name: "Name",
   itemCount: "Items inside",
+  reclaimable: "Safe to free",
 };
 
 const MB = 1024 ** 2;
@@ -148,6 +151,20 @@ export function ListControls(props: Props) {
           </select>
         </label>
 
+        <label className="field">
+          <select
+            aria-label="Verdict"
+            value={query.scope.kind === "roots" ? query.scope.verdict : (filter.verdict ?? "")}
+            onChange={(event) => onFilter({ verdict: (event.target.value || null) as Verdict | null })}
+          >
+            <option value="">Any verdict</option>
+            {(Object.keys(VERDICT_LABEL) as Verdict[]).map((verdict) => (
+              <option key={verdict} value={verdict}>
+                {VERDICT_LABEL[verdict]}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
       <div className="crumbs">
         {children}

@@ -14,6 +14,7 @@ export const CATEGORIES = [
   "documents",
   "archives",
   "other",
+  "holding",
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
 
@@ -30,10 +31,18 @@ export const CATEGORY_LABEL: Record<Category, string> = {
   documents: "Documents",
   archives: "Archives and installers",
   other: "Other",
+  holding: "Holding area",
 };
 
+/** Safe: the proof is on this PC. Review: Memoger cannot vouch for it. Keep: it cannot be removed. */
+export type Verdict = "safe" | "review" | "keep";
+export const VERDICT_LABEL: Record<Verdict, string> = { safe: "Safe", review: "Review", keep: "Keep" };
+
+/** The part of Windows where a Keep item is dealt with instead. */
+export type Place = "installedApps" | "storage" | "recycleBin";
+
 export type NodeKind = "dir" | "file" | "link";
-export type OwnerKind = "windows" | "program" | "game" | "project" | "toolCache" | "you";
+export type OwnerKind = "windows" | "program" | "game" | "project" | "toolCache" | "you" | "memoger";
 
 export interface Owner {
   name: string;
@@ -60,6 +69,13 @@ export interface NodeInfo {
   /** A folder Windows would not let Memoger list: what is inside is not counted. */
   unreadable: boolean;
   linkTarget: string | null;
+  verdict: Verdict;
+  /** What removing this item alone gives back: a file that also has a name elsewhere gives nothing. */
+  frees: number;
+  /** What removing the Safe items in it, or it when it is Safe itself, gives back. */
+  reclaimable: number;
+  /** In the holding area now. */
+  gone: boolean;
 }
 
 export interface Totals {
@@ -108,29 +124,110 @@ export interface Summary {
   driveTotal: number;
   driveFree: number;
   lastAccessRecorded: boolean;
+  /** Something was moved, put back or deleted for good since this scan. */
+  stale: boolean;
+  /** Memoger runs as administrator, so removal is off. */
+  elevated: boolean;
 }
+
+/** Why an item has its verdict, in sentences. A command to type stands between backticks. */
+export interface Explanation {
+  verdict: Verdict;
+  rule: string;
+  reason: string;
+  proof: string[];
+  comesBack: string | null;
+  place: Place | null;
+  ownerEvidence: string | null;
+  frees: number;
+  sharedWith: { label: string; bytes: number }[];
+  /** There are more places than `sharedWith` names. */
+  sharedPartial: boolean;
+  linksIn: string[];
+  linksInTotal: number;
+  /** Why it cannot go on the removal list; null when it can. */
+  cannotRemove: string | null;
+}
+
+export interface RemovalLine {
+  info: NodeInfo;
+  path: string;
+  explanation: Explanation;
+}
+
+export interface RemovalReview {
+  safe: RemovalLine[];
+  review: RemovalLine[];
+  refused: RemovalLine[];
+  frees: number;
+  /** The holding area they go to. */
+  holding: string;
+}
+
+export interface HeldRef {
+  drive: string;
+  id: number;
+}
+
+export type RemovalResult =
+  | { kind: "moved"; node: number; held: HeldRef }
+  | { kind: "skipped" | "refused"; node: number; why: string };
+
+export interface HeldItem {
+  id: number;
+  name: string;
+  from: string;
+  isDir: boolean;
+  removedMs: number;
+  size: number;
+  frees: number;
+  verdict: Verdict;
+  reason: string;
+}
+
+export type SettledAs = "neverMoved" | "wasMoved" | "finishedDeleting" | "missing";
+
+export interface HeldList {
+  items: { at: HeldRef; item: HeldItem }[];
+  size: number;
+  frees: number;
+  /** What an interrupted run had left, and how it was settled just now. */
+  settled: { id: number; name: string; what: SettledAs }[];
+  /** Holding folders that could not be opened, each with why. */
+  unusable: string[];
+}
+
+export type RestoreResult = { kind: "restored"; at: HeldRef; path: string } | { kind: "blocked"; at: HeldRef; why: string };
+export type EmptyResult = { kind: "emptied"; at: HeldRef } | { kind: "failed"; at: HeldRef; why: string };
 
 export interface ItemDetail {
   info: NodeInfo;
   path: string;
   categoryBytes: number[];
+  explanation: Explanation;
 }
 
 export type AppError =
-  | { kind: "noScan" | "staleScan" | "scanRunning" | "notFound" | "notAFolder" | "cancelled" }
+  | { kind: "noScan" | "staleScan" | "scanRunning" | "notFound" | "notAFolder" | "cancelled" | "elevated" }
   | { kind: "io"; message: string };
 
-export type GroupBy = "category" | "owner" | "fileType" | "ageBand";
-export type Sort = "size" | "created" | "modified" | "accessed" | "name" | "itemCount";
+export type GroupBy = "category" | "owner" | "fileType" | "ageBand" | "verdict";
+export type Sort = "size" | "created" | "modified" | "accessed" | "name" | "itemCount" | "reclaimable";
 export type AgeBand = "thisMonth" | "thisYear" | "oneToThreeYears" | "older";
 
-export type Scope = { kind: "children"; parent: number } | { kind: "files" } | { kind: "groups"; by: GroupBy };
+export type Scope =
+  | { kind: "children"; parent: number }
+  | { kind: "files" }
+  | { kind: "groups"; by: GroupBy }
+  /** The topmost items of one verdict. Only category, owner and text narrow it. */
+  | { kind: "roots"; verdict: Verdict };
 
 export interface Filter {
   category?: Category | null;
   owner?: string | null;
   fileType?: string | null;
   ageBand?: AgeBand | null;
+  verdict?: Verdict | null;
   minSize?: number | null;
   /** Inclusive, Unix milliseconds. */
   created?: [from: number, to: number] | null;

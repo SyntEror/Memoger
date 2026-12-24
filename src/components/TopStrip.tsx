@@ -233,7 +233,7 @@ export function TopStrip(props: Props) {
           <Headline picture={picture} progress={progress} scanning={scanning} />
         ) : (
           <div className="headline">
-            <span>Scan a drive to see what is using its space. Nothing is changed or removed.</span>
+            <span>Scan a drive to see what is using its space. Nothing is removed until you confirm it.</span>
           </div>
         )}
         <div className="actions">

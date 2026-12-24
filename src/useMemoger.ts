@@ -21,6 +21,8 @@ export function errorText(error: unknown): string {
       return "That item is not in this scan any more. Scan again to refresh the list.";
     case "notAFolder":
       return "Only a folder can be scanned on its own.";
+    case "elevated":
+      return "Removal is off while Memoger runs as administrator.";
     case "io":
       return `Windows refused that: ${(e as { message: string }).message}`;
     default:
@@ -90,10 +92,13 @@ export function useMemoger() {
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState<Query>(() => rootQuery(0));
   const [selected, select] = useState<ItemRef | null>(null);
+  /** The removal list: items of the loaded scan. */
+  const [basket, setBasket] = useState<number[]>([]);
 
   /** Loads the current scan and puts the list back at its top. */
   const reload = useCallback(async () => {
     select(null);
+    setBasket([]); // its ids belong to the scan that was loaded
     try {
       const loaded = await api.getSummary();
       setSummary(loaded);
@@ -154,6 +159,12 @@ export function useMemoger() {
     setQuery,
     selected,
     select,
+    basket,
+    toggleBasket: useCallback(
+      (node: number) => setBasket((now) => (now.includes(node) ? now.filter((n) => n !== node) : [...now, node])),
+      [],
+    ),
+    clearBasket: useCallback(() => setBasket([]), []),
     startScan,
     cancelScan,
     report,

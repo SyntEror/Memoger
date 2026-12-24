@@ -386,10 +386,20 @@ button {
   opacity: 0.72;
 }
 
-.button + .button {
+.button + .button,
+.button.secondary {
   background: transparent;
   color: var(--ink);
   border-color: var(--line-strong);
+}
+
+/* Said by the dashed outline as well as the grey. */
+.button:disabled {
+  border: 1px dashed var(--ink-3);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  opacity: 1;
+  cursor: not-allowed;
 }
 
 .link {
@@ -884,14 +894,14 @@ select:hover {
 /* One set of columns for the header and every row. */
 .cols {
   display: grid;
-  grid-template-columns: 168px minmax(140px, 1fr) 84px 132px 84px 84px 92px;
+  grid-template-columns: 168px minmax(140px, 1fr) 84px 76px 84px 132px 84px 84px 92px;
   column-gap: var(--s3);
   align-items: center;
   padding: 0 var(--s4);
 }
 
 .no-opened .cols {
-  grid-template-columns: 168px minmax(140px, 1fr) 84px 132px 84px 84px;
+  grid-template-columns: 168px minmax(140px, 1fr) 84px 76px 84px 132px 84px 84px;
 }
 
 /* Groups have a name and a count, nothing else. */
@@ -899,24 +909,35 @@ select:hover {
   grid-template-columns: 168px minmax(0, 1fr) 140px;
 }
 
-@container (max-width: 880px) {
+/* A narrower pane drops the columns that say least, a few at a time. The verdict stays. */
+@container (max-width: 1080px) {
   .col-created,
   .col-opened {
     display: none;
   }
 
   .pane:not(.groups) .cols {
-    grid-template-columns: 168px minmax(120px, 1fr) 84px 124px 84px;
+    grid-template-columns: 168px minmax(120px, 1fr) 84px 76px 84px 124px 84px;
   }
 }
 
-@container (max-width: 640px) {
+@container (max-width: 840px) {
+  .cell-category {
+    display: none;
+  }
+
+  .pane:not(.groups) .cols {
+    grid-template-columns: 168px minmax(120px, 1fr) 84px 76px 116px 84px;
+  }
+}
+
+@container (max-width: 720px) {
   .cell-owner {
     display: none;
   }
 
   .pane:not(.groups) .cols {
-    grid-template-columns: 168px minmax(100px, 1fr) 84px 84px;
+    grid-template-columns: 160px minmax(100px, 1fr) 84px 76px 84px;
   }
 }
 
@@ -1027,6 +1048,94 @@ select:hover {
   stroke: none;
 }
 
+.cell-free {
+  text-align: right;
+}
+
+/* ---- verdicts ------------------------------------------------------------------------ */
+
+.verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px 0 6px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+
+.verdict svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.verdict-safe {
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.verdict-review {
+  border-color: var(--ink-3);
+  background: var(--surface);
+}
+
+.verdict-keep {
+  background: var(--track);
+}
+
+.picked {
+  flex: none;
+}
+
+.picked rect {
+  fill: var(--ink);
+}
+
+.picked path {
+  fill: none;
+  stroke: var(--surface);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+code {
+  padding: 1px 5px;
+  border-radius: var(--r-s);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  user-select: text;
+}
+
+.why {
+  padding: var(--s3);
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-m);
+  overflow-wrap: anywhere;
+}
+
+.why-keep {
+  background: var(--surface-2);
+}
+
+.why-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.why .button {
+  justify-self: start;
+}
+
 .cell-category {
   display: flex;
   align-items: center;
@@ -1125,6 +1234,10 @@ select:hover {
   margin: var(--s2) 0 0;
 }
 
+.why h3 {
+  margin: 0 0 3px;
+}
+
 .inside li {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) auto 36px;
@@ -1153,6 +1266,7 @@ select:hover {
 .cat-documents { --cat: var(--cat-documents); --on-cat: var(--on-documents); }
 .cat-archives { --cat: var(--cat-archives); --on-cat: var(--on-archives); }
 .cat-other { --cat: var(--cat-other); --on-cat: var(--on-other); }
+.cat-holding { --cat: var(--cat-holding); --on-cat: var(--on-holding); }
 
 @media (prefers-reduced-motion: reduce) {
   *,

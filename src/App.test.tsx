@@ -28,12 +28,12 @@ async function openMenu(name: string) {
 }
 
 function totals(part: Partial<Totals> = {}): Totals {
-  return { files: 0, dirs: 0, diskBytes: 0, categoryBytes: new Array(12).fill(0), topLevel: [], ...part };
+  return { files: 0, dirs: 0, diskBytes: 0, categoryBytes: new Array(13).fill(0), topLevel: [], ...part };
 }
 
 /** A finished scan of C: — 900 bytes found, 800 of them videos, 100 unaccounted. */
 function summary(part: Partial<Summary> = {}): Summary {
-  const categoryBytes = new Array(12).fill(0);
+  const categoryBytes = new Array(13).fill(0);
   categoryBytes[6] = 800; // videos
   categoryBytes[7] = 100; // images
   return {
@@ -52,6 +52,8 @@ function summary(part: Partial<Summary> = {}): Summary {
     driveTotal: 2000,
     driveFree: 1000,
     lastAccessRecorded: true,
+    stale: false,
+    elevated: false,
     ...part,
   };
 }

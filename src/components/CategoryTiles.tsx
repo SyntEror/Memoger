@@ -12,11 +12,11 @@ interface Props {
   onPick: (category: Category | null) => void;
 }
 
-/** One tile per category, always all twelve, in a fixed order. Also the key to the drive bar. */
+/** One tile per category, always all twelve, in a fixed order. Also the key to the drive bar. The holding area is not one: it has its own screen. */
 export function CategoryTiles({ bytes, whole, active, disabled, onPick }: Props) {
   return (
     <div className="tiles" role="group" aria-label="Categories">
-      {CATEGORIES.map((category, i) => (
+      {CATEGORIES.filter((category) => category !== "holding").map((category, i) => (
         <button
           key={category}
           type="button"
