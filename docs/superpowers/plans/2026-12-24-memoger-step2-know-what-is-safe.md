@@ -199,7 +199,7 @@ pub fn is_cache_tag(head: &[u8]) -> bool;
 
 | Rule | Verdict | Reason shown | Comes back / place |
 |---|---|---|---|
-| Default | Review | Nothing Memoger knows vouches for removing this. The facts are below; you decide. | |
+| Default | Review | Nothing Memoger knows vouches for removing this. You decide. | |
 | YourFiles | Review | Your own files. Memoger cannot see inside files, so it cannot know whether something else refers to this, such as an editing project that uses this footage. | |
 | CloudSynced | Review | Inside a folder that syncs to the cloud. Removing it here also removes it from the cloud and from your other devices. To free the disk and keep the file, right-click it in File Explorer and choose Free up space. | |
 | Leftover | Review | No installed program claims this. It may hold saves, licences or settings. | |

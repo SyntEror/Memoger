@@ -1241,7 +1241,7 @@ select:hover {
 }
 
 @container (max-width: 840px) {
-  .cell-category {
+  .cols .cell-category {
     display: none;
   }
 
@@ -1374,6 +1374,7 @@ select:hover {
 /* ---- verdicts ------------------------------------------------------------------------ */
 
 .verdict {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1383,6 +1384,7 @@ select:hover {
   border-radius: 11px;
   font-size: var(--fs-small);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .verdict svg {

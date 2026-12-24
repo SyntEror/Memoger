@@ -139,7 +139,7 @@ pub const RULES: &[Rule] = &[
     review(
         RuleId::Default,
         "Anything no other rule decides.",
-        "Nothing Memoger knows vouches for removing this. The facts are below; you decide.",
+        "Nothing Memoger knows vouches for removing this. You decide.",
     ),
     review(
         RuleId::YourFiles,
