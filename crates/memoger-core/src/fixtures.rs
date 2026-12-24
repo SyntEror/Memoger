@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::index::{Index, IndexBuilder, NodeId};
+use crate::index::{Index, IndexBuilder, Inherited, NodeId};
+use crate::rules::RuleId;
 use crate::winfs::RawEntry;
 use crate::zone::{Classifier, Zone};
 
@@ -49,7 +50,19 @@ pub struct Tree {
 
 impl Tree {
     pub fn new(root: &str, zones: Vec<Zone>) -> Tree {
-        let builder = IndexBuilder::new(root.into(), Classifier::new(zones));
+        Tree::with_classifier(root, Classifier::new(zones))
+    }
+
+    pub fn with_classifier(root: &str, classifier: Classifier) -> Tree {
+        Tree::around(root, IndexBuilder::new(root.into(), classifier))
+    }
+
+    /// A scan of one folder of an earlier scan, with what that scan knew about it.
+    pub fn inheriting(root: &str, classifier: Classifier, above: Inherited) -> Tree {
+        Tree::around(root, IndexBuilder::inheriting(root.into(), classifier, above))
+    }
+
+    fn around(root: &str, builder: IndexBuilder) -> Tree {
         let dirs = HashMap::from([(PathBuf::from(root), builder.root())]);
         Tree { builder, dirs }
     }
@@ -67,9 +80,34 @@ impl Tree {
         *self.dirs.get(Path::new(dir)).unwrap_or_else(|| panic!("{dir} was not in any listing"))
     }
 
-    pub fn finish(self, shared_stores: &[&str]) -> Index {
-        self.builder.finish(&shared_stores.iter().map(PathBuf::from).collect::<Vec<_>>())
+    /// Says the folder holds a valid CACHEDIR.TAG file, as the scanner does after reading it.
+    pub fn tag(&mut self, dir: &str) -> &mut Tree {
+        let id = self.dir_id(dir);
+        self.builder.mark_cache_tagged(id);
+        self
     }
+
+    /// Finished at time zero: every date counts as recent, so nothing is old.
+    pub fn finish(self, shared_stores: &[&str]) -> Index {
+        self.finish_at(shared_stores, 0)
+    }
+
+    pub fn finish_at(self, shared_stores: &[&str], now_ms: i64) -> Index {
+        self.builder.finish(&shared_stores.iter().map(PathBuf::from).collect::<Vec<_>>(), now_ms)
+    }
+}
+
+/// A known location with that rule: no category, no owner.
+pub fn ruled(path: &str, rule: RuleId) -> Zone {
+    Zone { path: path.into(), category: None, owner: None, child_owner: false, tool_homes: false, rule }
+}
+
+/// Lists `root`, a folder an earlier listing held, as a project with full proof for its
+/// `node_modules`: `package.json`, `pnpm-lock.yaml` and `node_modules\x\index.js` (100 bytes).
+pub fn project(t: &mut Tree, root: &str) {
+    t.list(root, vec![file("package.json", 0, 1), file("pnpm-lock.yaml", 0, 1), dir("node_modules", 0)]);
+    t.list(&format!(r"{root}\node_modules"), vec![dir("x", 0)]);
+    t.list(&format!(r"{root}\node_modules\x"), vec![file("index.js", 0, 100)]);
 }
 
 /// The node at `path`, found by walking names down from the root.
@@ -89,7 +127,7 @@ pub fn find(index: &Index, path: &str) -> NodeId {
 
 const DAY_MS: i64 = 86_400_000;
 
-fn aged(mut entry: RawEntry, now_ms: i64, modified_days_ago: i64, created_days_ago: i64) -> RawEntry {
+pub fn aged(mut entry: RawEntry, now_ms: i64, modified_days_ago: i64, created_days_ago: i64) -> RawEntry {
     entry.modified_ms = now_ms - modified_days_ago * DAY_MS;
     entry.accessed_ms = entry.modified_ms;
     entry.created_ms = now_ms - created_days_ago * DAY_MS;
@@ -121,4 +159,34 @@ pub fn sample_index(now_ms: i64) -> Index {
     t.list(r"C:\code\app\node_modules", vec![dir("x", 9)]);
     t.list(r"C:\code\app\node_modules\x", vec![aged(file("index.js", 10, 100), now_ms, 2 * 365, 3 * 365)]);
     t.finish(&[])
+}
+
+/// A small judged drive:
+///
+/// | Path                                  | Bytes | Verdict                    |
+/// |---------------------------------------|-------|----------------------------|
+/// | `C:\code\app\package.json`            | 1     | Review                     |
+/// | `C:\code\app\pnpm-lock.yaml`          | 1     | Review                     |
+/// | `C:\code\app\src\main.ts`            | 10    | Review                     |
+/// | `C:\code\app\node_modules\x\index.js` | 100   | Safe (rule `NodeModules`)  |
+/// | `C:\Windows\notepad.exe`              | 50    | Keep (rule `System`)       |
+/// | `C:\media\clip.mp4`                   | 500   | Review                     |
+/// | `C:\j` -> `D:\elsewhere`              | 0     | Review (a link)            |
+///
+/// Every file was changed 30 days before `now_ms` and created 60 days before it.
+pub fn judged_index(now_ms: i64) -> Index {
+    let old = |name: &str, bytes: u64| aged(file(name, 0, bytes), now_ms, 30, 60);
+    let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Windows", RuleId::System)]);
+    t.list(r"C:\", vec![dir("code", 0), dir("Windows", 0), dir("media", 0), link("j", r"D:\elsewhere")]);
+    t.list(r"C:\code", vec![dir("app", 0)]);
+    t.list(
+        r"C:\code\app",
+        vec![old("package.json", 1), old("pnpm-lock.yaml", 1), dir("src", 0), dir("node_modules", 0)],
+    );
+    t.list(r"C:\code\app\src", vec![old("main.ts", 10)]);
+    t.list(r"C:\code\app\node_modules", vec![dir("x", 0)]);
+    t.list(r"C:\code\app\node_modules\x", vec![old("index.js", 100)]);
+    t.list(r"C:\Windows", vec![old("notepad.exe", 50)]);
+    t.list(r"C:\media", vec![old("clip.mp4", 500)]);
+    t.finish_at(&[], now_ms)
 }

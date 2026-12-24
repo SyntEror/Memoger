@@ -3,13 +3,14 @@
 //! Worker threads only read directory listings. One collector (the calling thread) owns the
 //! index builder, so the index needs no locks and progress is reported from one place.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::index::{Index, IndexBuilder, Inherited, NodeId, Totals};
+use crate::rules::is_cache_tag;
 use crate::winfs::{RawEntry, read_dir_raw};
 use crate::zone::Classifier;
 
@@ -19,6 +20,8 @@ pub struct ScanOptions {
     pub progress_every: Duration,
     /// For a scan of one folder of an earlier scan: what that scan knew about the folder.
     pub above: Option<Inherited>,
+    /// The time verdicts are given at: "untouched for seven days" counts back from here.
+    pub now_ms: i64,
 }
 
 impl Default for ScanOptions {
@@ -27,8 +30,24 @@ impl Default for ScanOptions {
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
             progress_every: Duration::from_millis(200),
             above: None,
+            now_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64),
         }
     }
+}
+
+/// A file whose bytes are not on this disk: opening it would download it.
+const NOT_ON_DISK: u32 = 0x1000 | 0x4_0000 | 0x40_0000; // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+
+/// True when the folder holds a CACHEDIR.TAG file that starts with the standard signature.
+/// These 43 bytes are the only file content the scanner ever reads.
+fn holds_cache_tag(dir: &Path, entries: &[RawEntry]) -> bool {
+    let tag = entries.iter().find(|e| e.name.eq_ignore_ascii_case("CACHEDIR.TAG"));
+    let Some(tag) = tag.filter(|e| !e.is_dir() && !e.is_link() && e.attributes & NOT_ON_DISK == 0) else {
+        return false;
+    };
+    let mut head = Vec::with_capacity(43);
+    let read = std::fs::File::open(dir.join(&tag.name)).and_then(|file| file.take(43).read_to_end(&mut head));
+    read.is_ok() && is_cache_tag(&head)
 }
 
 #[derive(Debug)]
@@ -88,13 +107,14 @@ pub fn scan_with(
         // Bounded, so readers wait when they get ahead of the collector instead of piling
         // listings up in memory. The receiver lives in this closure: when a cancel returns
         // from it, waiting readers see the channel close and stop.
-        let (tx, rx) = mpsc::sync_channel::<(NodeId, PathBuf, io::Result<Vec<RawEntry>>)>(1024);
+        let (tx, rx) = mpsc::sync_channel::<(NodeId, PathBuf, io::Result<Vec<RawEntry>>, bool)>(1024);
         let read_later = |dir: NodeId, path: PathBuf| {
             let tx = tx.clone();
             scope.spawn(move |_| {
                 if !cancel.load(Ordering::Relaxed) {
                     let listing = reader(&path);
-                    let _ = tx.send((dir, path, listing));
+                    let tagged = listing.as_ref().is_ok_and(|entries| holds_cache_tag(&path, entries));
+                    let _ = tx.send((dir, path, listing, tagged));
                 }
             });
         };
@@ -102,6 +122,9 @@ pub fn scan_with(
         // Folders handed to the pool whose listing has not come back yet.
         let mut waiting = 0usize;
         let root_id = builder.root();
+        if holds_cache_tag(&root, &first) {
+            builder.mark_cache_tagged(root_id);
+        }
         for (dir, path) in builder.add_listing(root_id, first) {
             read_later(dir, path);
             waiting += 1;
@@ -115,8 +138,11 @@ pub fn scan_with(
                 return;
             }
             // The timeout only bounds how long a cancel can go unnoticed.
-            let Ok((dir, path, listing)) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
+            let Ok((dir, path, listing, tagged)) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
             waiting -= 1;
+            if tagged {
+                builder.mark_cache_tagged(dir);
+            }
             match listing {
                 Ok(entries) => {
                     for (child, child_path) in builder.add_listing(dir, entries) {
@@ -138,7 +164,7 @@ pub fn scan_with(
         return Err(ScanError::Cancelled);
     }
     on_progress(&builder.totals(), &root);
-    Ok(builder.finish(shared_stores))
+    Ok(builder.finish(shared_stores, opts.now_ms))
 }
 
 #[cfg(test)]

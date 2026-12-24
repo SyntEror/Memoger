@@ -124,3 +124,21 @@ fn a_relative_root_is_scanned_from_the_current_folder() {
     assert!(i.path(i.root()).unwrap().is_absolute());
     assert!(i.totals().files > 0);
 }
+
+#[test]
+fn a_valid_cache_tag_is_read_and_a_wrong_one_is_not() {
+    use memoger_core::rules::{RuleId, Verdict};
+    let t = tmp();
+    std::fs::create_dir_all(t.path().join("c1")).unwrap();
+    std::fs::create_dir_all(t.path().join("c2")).unwrap();
+    std::fs::write(t.path().join("c1/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# made by a test\n").unwrap();
+    std::fs::write(t.path().join("c2/CACHEDIR.TAG"), "hello").unwrap();
+    write(&t.path().join("c1/blob.bin"), 4_096);
+    write(&t.path().join("c2/blob.bin"), 4_096);
+    let i = scan(t.path(), none(), &[], &ScanOptions::default(), &running(), &mut quiet()).unwrap();
+    let child = |name: &str| *i.children(i.root()).iter().find(|c| i.info(**c).unwrap().name == name).unwrap();
+    assert_eq!(i.rule(child("c1")), Some(RuleId::CacheDirTag));
+    assert_eq!(i.info(child("c1")).unwrap().verdict, Verdict::Safe);
+    assert_eq!(i.rule(child("c2")), Some(RuleId::Default));
+    assert_eq!(i.info(child("c2")).unwrap().verdict, Verdict::Review);
+}

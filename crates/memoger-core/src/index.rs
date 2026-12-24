@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::category::{Category, file_type_category};
+use crate::rules::{RuleId, Verdict};
 use crate::winfs::RawEntry;
 use crate::zone::{Classifier, Owner, OwnerKind, PROJECT_SKIP_DIRS, SYSTEM_ROOT_FILES, is_project_marker};
 
@@ -53,6 +54,17 @@ pub struct NodeInfo {
     /// A folder Windows would not let us list: what is inside is not counted.
     pub unreadable: bool,
     pub link_target: Option<String>,
+    /// What Memoger says about removing it. `Index::rule` names the rule behind it.
+    pub verdict: Verdict,
+}
+
+/// One thing that cost a folder its Safe verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Witness {
+    pub path: String,
+    /// Where it points, for a link.
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -66,7 +78,7 @@ pub struct Totals {
     pub top_level: Vec<(String, u64)>,
 }
 
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 const KIND_DIR: u8 = 0;
 const KIND_FILE: u8 = 1;
 const KIND_LINK: u8 = 2;
@@ -76,6 +88,8 @@ const SHARED: u8 = 0b0100;
 const EXACT_NAME: u8 = 0b1000;
 /// A folder Windows would not let us list.
 const UNREADABLE: u8 = 0b1_0000;
+/// A folder holding a CACHEDIR.TAG file with the standard signature.
+const CACHE_TAGGED: u8 = 0b10_0000;
 
 /// One item. Kept at 48 bytes: a scan holds millions.
 #[derive(Clone)]
@@ -87,7 +101,7 @@ pub(crate) struct Node {
     /// 0 for none, otherwise 1 + an index into `Arena::owners`.
     pub(crate) owner: u32,
     /// Folder: its index in `Arena::dirs`.
-    dir: u32,
+    pub(crate) dir: u32,
     /// Unix seconds.
     pub(crate) created: u32,
     pub(crate) modified: u32,
@@ -109,6 +123,14 @@ impl Node {
     pub(crate) fn category(&self) -> Category {
         Category::ALL[self.category as usize]
     }
+
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.flags & UNREADABLE != 0
+    }
+
+    pub(crate) fn is_cache_tagged(&self) -> bool {
+        self.flags & CACHE_TAGGED != 0
+    }
 }
 
 /// What a scan knew about one of its folders, for a later scan of that folder alone. The
@@ -122,58 +144,80 @@ pub struct Inherited {
     zone_root: bool,
     tool_homes: bool,
     in_repo: bool,
+    /// The rule the folder hands down to what is inside it.
+    rule: RuleId,
+    /// The rule the folder was given itself.
+    own: RuleId,
+    /// The installed program whose name claimed the folder's owner.
+    claimed_by: Option<String>,
+    created_ms: i64,
+    modified_ms: i64,
 }
 
 /// What a folder passes down to the things inside it.
 #[derive(Clone, Copy)]
-struct Ctx {
+pub(crate) struct Ctx {
     /// `None`: files here are categorized by their type.
     category: Option<Category>,
     owner: u32,
     /// Which of the scan root's children this folder sits under.
     top: u32,
     /// A folder here that holds a project marker becomes a project.
-    detect_projects: bool,
+    pub(crate) detect_projects: bool,
     /// Each folder directly inside is its own program (or game), by name.
     child_owner: bool,
     /// This folder is itself a known location, so it is never a project.
-    zone_root: bool,
+    pub(crate) zone_root: bool,
     /// A folder directly inside whose name starts with a dot is a tool's own folder.
     tool_homes: bool,
     /// Inside a repository (a project with `.git`): a project file further down marks a part
     /// of it, not a project of its own.
-    in_repo: bool,
+    pub(crate) in_repo: bool,
+    /// The rule a known location gives what is inside it. `verdict::judge` starts from it.
+    pub(crate) rule: RuleId,
 }
 
-struct Dir {
+pub(crate) struct Dir {
     children: Vec<NodeId>,
     /// Filled in by `finish`.
     category_bytes: [u64; Category::COUNT],
     item_count: u64,
-    ctx: Ctx,
+    pub(crate) ctx: Ctx,
 }
 
-struct Arena {
-    root_path: PathBuf,
-    nodes: Vec<Node>,
-    dirs: Vec<Dir>,
+pub(crate) struct Arena {
+    pub(crate) root_path: PathBuf,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) dirs: Vec<Dir>,
     /// Every name, back to back.
     names: String,
     exact_names: HashMap<u32, OsString>,
     link_targets: HashMap<u32, String>,
-    owners: Vec<Owner>,
+    pub(crate) owners: Vec<Owner>,
     unreadable: Vec<u32>,
+    /// Each project's owner and the folder it starts at, in owner order. A project is its own
+    /// owner even when another has the same name; `finish` tells those apart.
+    project_roots: Vec<(u32, u32)>,
+    /// The installed program whose name claimed an owner that is known by name only.
+    claims: HashMap<u32, String>,
+    /// One `RuleId` per item, filled in by `verdict::judge`.
+    pub(crate) rules: Vec<u8>,
+    /// A scan of one folder of an earlier scan: the Safe rule that scan gave the folder, on
+    /// proof that sat beside it, out of this scan's sight.
+    pub(crate) root_rule: Option<RuleId>,
+    /// What cost a folder its Safe verdict, by that folder.
+    pub(crate) witnesses: HashMap<u32, Vec<Witness>>,
 }
 
 impl Arena {
-    fn name(&self, id: u32) -> &str {
+    pub(crate) fn name(&self, id: u32) -> &str {
         let node = &self.nodes[id as usize];
         let start = node.name_off as usize;
         &self.names[start..start + node.name_len as usize]
     }
 
     /// The exact path, also for names that are not valid Unicode.
-    fn path(&self, id: u32) -> PathBuf {
+    pub(crate) fn path(&self, id: u32) -> PathBuf {
         let mut chain = Vec::new();
         let mut at = id;
         while self.nodes[at as usize].parent != NONE {
@@ -190,7 +234,7 @@ impl Arena {
         path
     }
 
-    fn children(&self, id: u32) -> &[NodeId] {
+    pub(crate) fn children(&self, id: u32) -> &[NodeId] {
         match self.nodes.get(id as usize) {
             Some(node) if node.dir != NONE => &self.dirs[node.dir as usize].children,
             _ => &[],
@@ -228,9 +272,6 @@ pub struct IndexBuilder {
     arena: Arena,
     classifier: Classifier,
     owner_ids: HashMap<Owner, u32>,
-    /// Each project's owner and the folder it starts at. A project is its own owner even when
-    /// another has the same name; `finish` tells those apart.
-    project_roots: Vec<(u32, u32)>,
     /// The first name seen for each file id.
     // ponytail: one map entry per file, about 200 MB at five million files; keep only ids seen twice if memory matters
     first_name: HashMap<u64, u32>,
@@ -257,13 +298,14 @@ impl IndexBuilder {
             zone_root: false,
             tool_homes: false,
             in_repo: false,
+            rule: RuleId::Default,
         };
         let above: Vec<&Path> = root.ancestors().collect();
         for path in above.into_iter().rev() {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             ctx = builder.enter(ctx, path, &name);
         }
-        builder.push_root(ctx);
+        builder.push_root(ctx, 0, 0);
         builder
     }
 
@@ -272,7 +314,13 @@ impl IndexBuilder {
     pub fn inheriting(root: PathBuf, classifier: Classifier, above: Inherited) -> Self {
         let mut builder = Self::empty(root, classifier);
         let owner = above.owner.map_or(0, |owner| builder.intern(owner));
-        builder.push_root(Ctx {
+        if let Some(program) = above.claimed_by {
+            builder.arena.claims.insert(owner, program);
+        }
+        // `TempOld` is not taken over: it is judged again from the dates.
+        let proven = above.own.verdict() == Verdict::Safe && above.own != RuleId::TempOld;
+        builder.arena.root_rule = proven.then_some(above.own);
+        let ctx = Ctx {
             category: above.category,
             owner,
             top: NONE,
@@ -281,7 +329,9 @@ impl IndexBuilder {
             zone_root: above.zone_root,
             tool_homes: above.tool_homes,
             in_repo: above.in_repo,
-        });
+            rule: above.rule,
+        };
+        builder.push_root(ctx, above.created_ms, above.modified_ms);
         builder
     }
 
@@ -296,10 +346,14 @@ impl IndexBuilder {
                 link_targets: HashMap::new(),
                 owners: Vec::new(),
                 unreadable: Vec::new(),
+                project_roots: Vec::new(),
+                claims: HashMap::new(),
+                rules: Vec::new(),
+                root_rule: None,
+                witnesses: HashMap::new(),
             },
             classifier,
             owner_ids: HashMap::new(),
-            project_roots: Vec::new(),
             first_name: HashMap::new(),
             later_names: Vec::new(),
             files: 0,
@@ -310,15 +364,16 @@ impl IndexBuilder {
         }
     }
 
-    fn push_root(&mut self, ctx: Ctx) {
+    /// The dates are zero when nothing told us them: nobody listed the folder above the root.
+    fn push_root(&mut self, ctx: Ctx, created_ms: i64, modified_ms: i64) {
         let blank = RawEntry {
             name: OsString::new(),
             attributes: 0,
             reparse_tag: 0,
             logical_size: 0,
             disk_size: 0,
-            created_ms: 0,
-            modified_ms: 0,
+            created_ms,
+            modified_ms,
             accessed_ms: 0,
             file_id: 0,
             link_target: None,
@@ -351,7 +406,7 @@ impl IndexBuilder {
             let name = dir_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.arena.owners.push(Owner { name, kind: OwnerKind::Project, confirmed: true });
             ctx.owner = self.arena.owners.len() as u32;
-            self.project_roots.push((ctx.owner, dir.0));
+            self.arena.project_roots.push((ctx.owner, dir.0));
             ctx.category = Some(Category::Development);
             ctx.in_repo = has_git;
             self.arena.dirs[dir_index].ctx = ctx;
@@ -440,6 +495,12 @@ impl IndexBuilder {
         self.arena.unreadable.push(dir.0);
     }
 
+    /// Records that a folder holds a CACHEDIR.TAG file with the standard signature: the
+    /// program that made the folder says it is a cache.
+    pub fn mark_cache_tagged(&mut self, dir: NodeId) {
+        self.arena.nodes[dir.0 as usize].flags |= CACHE_TAGGED;
+    }
+
     /// Totals so far. A file with several hard links is counted at the first name seen.
     pub fn totals(&self) -> Totals {
         Totals {
@@ -457,13 +518,13 @@ impl IndexBuilder {
         }
     }
 
-    /// Settles hard links and sums every folder.
+    /// Settles hard links, sums every folder and gives every item its verdict, as of `now_ms`.
     ///
     /// A file with several names has its bytes at exactly one of them, chosen the same way
     /// on every scan: a name under one of `shared_stores` first, otherwise the first path in
     /// alphabetical order. The bytes are the largest size any of the names reported, because
     /// Windows only refreshes the listing of the name a file was last written through.
-    pub fn finish(mut self, shared_stores: &[PathBuf]) -> Index {
+    pub fn finish(mut self, shared_stores: &[PathBuf], now_ms: i64) -> Index {
         let mut groups: HashMap<u64, Vec<u32>> = HashMap::new();
         for &(file_id, node) in &self.later_names {
             groups.entry(file_id).or_insert_with(|| vec![self.first_name[&file_id]]).push(node);
@@ -500,6 +561,7 @@ impl IndexBuilder {
             *uses.entry(lower(owner)).or_default() += 1;
         }
         let renamed: Vec<(u32, String, String)> = self
+            .arena
             .project_roots
             .iter()
             .filter(|(owner, _)| uses[&lower(&self.arena.owners[*owner as usize - 1])] > 1)
@@ -564,6 +626,8 @@ impl IndexBuilder {
             }
         }
 
+        crate::verdict::judge(&mut self.arena, (now_ms / 1000).clamp(0, u32::MAX as i64) as u32);
+
         let totals = Totals {
             files: self.files,
             dirs: self.dirs,
@@ -581,9 +645,10 @@ impl IndexBuilder {
 
     /// What `path` (a folder named `name`, inside a folder with `parent`) passes down.
     fn enter(&mut self, parent: Ctx, path: &Path, name: &str) -> Ctx {
-        let zone = self.classifier.zone_at(path).map(|z| (z.category, z.owner.clone(), z.child_owner, z.tool_homes));
+        let zone =
+            self.classifier.zone_at(path).map(|z| (z.category, z.owner.clone(), z.child_owner, z.tool_homes, z.rule));
         match zone {
-            Some((category, owner, child_owner, tool_homes)) => Ctx {
+            Some((category, owner, child_owner, tool_homes, rule)) => Ctx {
                 category,
                 owner: owner.map_or(0, |o| self.intern(o)),
                 top: parent.top,
@@ -592,20 +657,34 @@ impl IndexBuilder {
                 zone_root: true,
                 tool_homes,
                 in_repo: false,
+                rule,
             },
             None => {
                 // `.bun`, `.vscode`: a tool's own folder, whatever project files it holds.
                 let tool_home = parent.tool_homes && name.starts_with('.');
+                let owner = if parent.child_owner || tool_home {
+                    // By name only: a folder in a games library is a game, any other a program.
+                    let kind = if parent.category == Some(Category::Games) { OwnerKind::Game } else { OwnerKind::Program };
+                    self.intern(Owner { name: name.to_owned(), kind, confirmed: false })
+                } else {
+                    parent.owner
+                };
+                // A folder directly in a folder of programs' data belongs to the installed
+                // program whose name matches it, or to nobody Memoger knows.
+                let rule = if parent.child_owner && parent.rule == RuleId::ProgramsRoot {
+                    match self.classifier.claimed_by(name).map(str::to_owned) {
+                        Some(program) => {
+                            self.arena.claims.insert(owner, program);
+                            RuleId::ProgramData
+                        }
+                        None => RuleId::Leftover,
+                    }
+                } else {
+                    parent.rule
+                };
                 Ctx {
                     category: parent.category,
-                    owner: if parent.child_owner || tool_home {
-                        // By name only: a folder in a games library is a game, any other a program.
-                        let kind =
-                            if parent.category == Some(Category::Games) { OwnerKind::Game } else { OwnerKind::Program };
-                        self.intern(Owner { name: name.to_owned(), kind, confirmed: false })
-                    } else {
-                        parent.owner
-                    },
+                    owner,
                     top: parent.top,
                     detect_projects: parent.detect_projects
                         && !tool_home
@@ -614,6 +693,7 @@ impl IndexBuilder {
                     zone_root: false,
                     tool_homes: false,
                     in_repo: parent.in_repo,
+                    rule,
                 }
             }
         }
@@ -704,7 +784,44 @@ impl Index {
             shared: node.flags & SHARED != 0,
             unreadable: node.flags & UNREADABLE != 0,
             link_target: self.arena.link_targets.get(&id.0).cloned(),
+            verdict: RuleId::from_u8(self.arena.rules[id.0 as usize]).verdict(),
         })
+    }
+
+    /// The rule that decided this item's verdict.
+    pub fn rule(&self, id: NodeId) -> Option<RuleId> {
+        self.arena.rules.get(id.0 as usize).map(|&rule| RuleId::from_u8(rule))
+    }
+
+    /// The installed program whose name matched this item's owner, when the owner is by name only.
+    pub fn claimed_by(&self, id: NodeId) -> Option<&str> {
+        let node = self.arena.nodes.get(id.0 as usize)?;
+        self.arena.claims.get(&node.owner).map(String::as_str)
+    }
+
+    /// The folder whose own project file or `.git` makes this item's project. `None` when the
+    /// item is in no project, or the project starts above this scan's root.
+    pub fn project_root(&self, id: NodeId) -> Option<NodeId> {
+        let owner = self.arena.nodes.get(id.0 as usize)?.owner;
+        let roots = &self.arena.project_roots;
+        roots.binary_search_by_key(&owner, |root| root.0).ok().map(|at| NodeId(roots[at].1))
+    }
+
+    /// What cost the folder around this item its Safe verdict. At most five.
+    pub fn witnesses(&self, id: NodeId) -> &[Witness] {
+        let mut at = id.0;
+        while let Some(node) = self.arena.nodes.get(at as usize) {
+            if let Some(found) = self.arena.witnesses.get(&at) {
+                return found;
+            }
+            // Only an item that lost its own Safe verdict has a folder above that says why.
+            let rule = RuleId::from_u8(self.arena.rules[at as usize]);
+            if !matches!(rule, RuleId::HoldsUnsafe | RuleId::Unread | RuleId::LinkedInto) {
+                break;
+            }
+            at = node.parent;
+        }
+        &[]
     }
 
     /// What a folder of this scan passes on to a scan of that folder alone.
@@ -719,6 +836,11 @@ impl Index {
             zone_root: ctx.zone_root,
             tool_homes: ctx.tool_homes,
             in_repo: ctx.in_repo,
+            rule: ctx.rule,
+            own: RuleId::from_u8(self.arena.rules[id.0 as usize]),
+            claimed_by: self.arena.claims.get(&ctx.owner).cloned(),
+            created_ms: node.created as i64 * 1000,
+            modified_ms: node.modified as i64 * 1000,
         })
     }
 
@@ -1075,7 +1197,7 @@ mod tests {
         let root = alone.root();
         let walk = alone.add_listing(root, vec![file("main.rs", 4, 5), dir("tool", 6)]);
         alone.add_listing(walk[0].0, vec![file("Cargo.toml", 7, 1)]);
-        let i = alone.finish(&[]);
+        let i = alone.finish(&[], 0);
         let main = info(&i, r"C:\app\src\main.rs");
         assert_eq!(main.owner.map(|o| (o.name, o.kind)), Some(("app".to_string(), OwnerKind::Project)));
         assert_eq!(main.category, Category::Development);

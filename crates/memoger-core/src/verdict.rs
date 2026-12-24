@@ -1,0 +1,906 @@
+//! The verdict on every item: which row of the rule table decides for it.
+//!
+//! `judge` runs once, when a scan finishes and every size is settled. The default is Review.
+//! Safe needs a known location with documentation behind it, proof beside the folder, or the
+//! maker's own cache tag; and anything that must be kept, or that syncs to the cloud, wins
+//! over all three.
+
+use std::collections::HashMap;
+
+use crate::index::{Arena, NONE, NodeKind, Witness};
+use crate::rules::{Markers, RuleId, Verdict, build_output, may_be_build_output};
+use crate::zone::{OwnerKind, SYSTEM_ROOT_FILES};
+
+const WEEK_S: u32 = 7 * 86_400;
+/// How many of the things that cost a folder its Safe verdict are remembered.
+const WITNESSES: usize = 5;
+
+/// Something in the folder, at any depth, was created or changed in the last seven days.
+const FRESH: u8 = 1;
+/// Something in the folder, at any depth, is a folder Windows would not list.
+const UNREAD: u8 = 2;
+
+/// Gives every item its rule. `IndexBuilder::finish` calls it once every size is settled.
+pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
+    let count = arena.nodes.len();
+    let cutoff = now_s.saturating_sub(WEEK_S);
+
+    // Children have higher ids than their parent, so one pass from the end folds each item's
+    // dates into every folder around it. A missing date is never "old".
+    let mut holds = vec![0u8; count];
+    for id in (0..count).rev() {
+        let node = &arena.nodes[id];
+        if node.created == 0 || node.modified == 0 || node.created > cutoff || node.modified > cutoff {
+            holds[id] |= FRESH;
+        }
+        if node.is_unreadable() {
+            holds[id] |= UNREAD;
+        }
+        if node.parent != NONE {
+            holds[node.parent as usize] |= holds[id];
+        }
+    }
+
+    // Parents first, so each item can ask what its folder turned out to be.
+    let mut rules: Vec<u8> = Vec::with_capacity(count);
+    let mut beside = (NONE, Markers::default());
+    for id in 0..count as u32 {
+        let rule = decide(arena, &rules, &holds, &mut beside, id);
+        rules.push(rule as u8);
+    }
+    arena.rules = rules;
+    stop_folders_holding_something_unsafe(arena);
+}
+
+/// What a folder's listing says, from the names in it.
+fn markers(arena: &Arena, dir: u32) -> Markers {
+    let entries = arena.children(dir).iter();
+    Markers::from_names(entries.map(|c| (arena.name(c.0), arena.nodes[c.0 as usize].kind() == NodeKind::Dir)))
+}
+
+/// One item's rule. The first step that matches wins, and the order is the safety: what must
+/// be kept and what syncs to the cloud are asked before any proof is.
+fn decide(arena: &Arena, rules: &[u8], holds: &[u8], beside: &mut (u32, Markers), id: u32) -> RuleId {
+    use RuleId::*;
+    let node = &arena.nodes[id as usize];
+    let (kind, parent) = (node.kind(), node.parent);
+    let ctx = |dir: u32| &arena.dirs[arena.nodes[dir as usize].dir as usize].ctx;
+    let own = (kind == NodeKind::Dir).then(|| ctx(id));
+    // The rule the item's folder carries: a folder's own, a file's or link's from its folder.
+    let base = own.map_or_else(|| ctx(parent).rule, |own| own.rule);
+    let above = (parent != NONE).then(|| RuleId::from_u8(rules[parent as usize]));
+    let drive_root = arena.root_path.parent().is_none();
+
+    // A link is never judged by where it points. It goes with a folder that is kept or safe.
+    if kind == NodeKind::Link {
+        return above.filter(|rule| rule.verdict() != Verdict::Review).unwrap_or(Link);
+    }
+    let name = arena.name(id);
+    if kind == NodeKind::File && parent == 0 && drive_root && SYSTEM_ROOT_FILES.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        return System;
+    }
+    // Keep beats Safe, and nothing in a cloud folder is Safe.
+    if base.blocks_safe() {
+        return base;
+    }
+    if base == Temp {
+        // The Temp folder itself is never removed. Below it, age decides.
+        return if own.is_some_and(|own| own.zone_root) || holds[id as usize] & FRESH != 0 {
+            Temp
+        } else if holds[id as usize] & UNREAD != 0 {
+            Unread
+        } else {
+            TempOld
+        };
+    }
+    if node.is_unreadable() {
+        return Unread;
+    }
+    // A known location says what it is.
+    if !matches!(base, Default | YourFiles | Leftover) {
+        return base;
+    }
+    // A scan of one folder alone: an earlier scan proved it from what sat beside it.
+    if parent == NONE {
+        if let Some(proven) = arena.root_rule {
+            return proven;
+        }
+    }
+    // Everything inside a safe folder goes with it.
+    if let Some(rule) = above.filter(|rule| rule.verdict() == Verdict::Safe) {
+        return rule;
+    }
+    let Some(own) = own else { return base };
+
+    // Build output: by name, with its proof beside it, in a project Memoger found itself. Not
+    // under `Leftover`: a program's own code can look exactly like a project.
+    if parent != NONE && base != Leftover && may_be_build_output(name) {
+        let holder = &arena.nodes[parent as usize];
+        let project = holder.owner.checked_sub(1).map(|at| &arena.owners[at as usize]);
+        let in_project = project.is_some_and(|owner| owner.kind == OwnerKind::Project && owner.confirmed)
+            && holder.owner == node.owner
+            && ctx(parent).detect_projects;
+        if in_project {
+            if beside.0 != parent {
+                *beside = (parent, markers(arena, parent));
+            }
+            if let Some(rule) = build_output(name, &beside.1, &markers(arena, id), ctx(parent).in_repo) {
+                return rule;
+            }
+        }
+    }
+    // The maker's own mark. Not on a known location, a drive, a project or a Python environment.
+    if node.is_cache_tagged() && !own.zone_root && !(parent == NONE && drive_root) {
+        let inside = markers(arena, id);
+        if !inside.project_marker && !inside.pyvenv_cfg {
+            return CacheDirTag;
+        }
+    }
+    base
+}
+
+/// Everything inside a Safe folder must be Safe. Where something is not, the topmost Safe
+/// folder around it stops being Safe, with everything in it that was, and remembers why.
+fn stop_folders_holding_something_unsafe(arena: &mut Arena) {
+    let safe = |rules: &[u8], id: u32| RuleId::from_u8(rules[id as usize]).verdict() == Verdict::Safe;
+    // By folder: the rule it gets, and the first few things that cost it its verdict.
+    let mut stopped: HashMap<u32, (RuleId, Vec<u32>)> = HashMap::new();
+    for id in 1..arena.nodes.len() as u32 {
+        let parent = arena.nodes[id as usize].parent;
+        if safe(&arena.rules, id) || !safe(&arena.rules, parent) {
+            continue;
+        }
+        let mut top = parent;
+        loop {
+            let above = arena.nodes[top as usize].parent;
+            if above == NONE || !safe(&arena.rules, above) {
+                break;
+            }
+            top = above;
+        }
+        let unread = arena.rules[id as usize] == RuleId::Unread as u8;
+        let (rule, witnesses) = stopped.entry(top).or_insert((RuleId::Unread, Vec::new()));
+        if !unread {
+            *rule = RuleId::HoldsUnsafe;
+        }
+        if witnesses.len() < WITNESSES {
+            witnesses.push(id);
+        }
+    }
+    let stopped: HashMap<u32, RuleId> = stopped
+        .into_iter()
+        .map(|(folder, (rule, witnesses))| {
+            let seen = witnesses.iter().map(|&id| Witness { path: arena.path(id).to_string_lossy().into_owned(), target: None });
+            arena.witnesses.insert(folder, seen.collect());
+            (folder, rule)
+        })
+        .collect();
+    rewrite(arena, &stopped);
+}
+
+/// Gives each folder in `stopped`, and everything Safe in it, the rule named for it.
+fn rewrite(arena: &mut Arena, stopped: &HashMap<u32, RuleId>) {
+    if stopped.is_empty() {
+        return;
+    }
+    const UNCHANGED: u8 = u8::MAX;
+    // Decided from the rules as they stand, then applied: a folder's new rule reaches only
+    // what was Safe in it, through what was Safe.
+    let mut changed = vec![UNCHANGED; arena.nodes.len()];
+    for id in 0..arena.nodes.len() {
+        if RuleId::from_u8(arena.rules[id]).verdict() != Verdict::Safe {
+            continue;
+        }
+        let parent = arena.nodes[id].parent;
+        changed[id] = match stopped.get(&(id as u32)) {
+            Some(rule) => *rule as u8,
+            None if parent != NONE => changed[parent as usize],
+            None => UNCHANGED,
+        };
+    }
+    for (rule, changed) in arena.rules.iter_mut().zip(changed) {
+        if changed != UNCHANGED {
+            *rule = changed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::category::Category;
+    use crate::fixtures::{Tree, aged, dir, file, find, judged_index, link, project, ruled};
+    use crate::index::{Index, IndexBuilder, NodeId, Witness};
+    use crate::rules::{RuleId, Verdict};
+    use crate::zone::{Classifier, Owner, OwnerKind, Zone};
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn v(i: &Index, path: &str) -> (Verdict, RuleId) {
+        let rule = i.rule(find(i, path)).unwrap_or_else(|| panic!("{path} has no rule"));
+        (rule.verdict(), rule)
+    }
+
+    fn safe(rule: RuleId) -> (Verdict, RuleId) {
+        (Verdict::Safe, rule)
+    }
+
+    fn review(rule: RuleId) -> (Verdict, RuleId) {
+        (Verdict::Review, rule)
+    }
+
+    fn keep(rule: RuleId) -> (Verdict, RuleId) {
+        (Verdict::Keep, rule)
+    }
+
+    /// A folder of programs' data: each folder inside is its own program, by name.
+    fn programs_root(path: &str) -> Zone {
+        Zone { child_owner: true, ..ruled(path, RuleId::ProgramsRoot) }
+    }
+
+    /// `C:\` holding `code\app`, a project with full proof for its node_modules.
+    fn with_project(zones: Vec<Zone>) -> Tree {
+        let mut t = Tree::new(r"C:\", zones);
+        t.list(r"C:\", vec![dir("code", 0)]).list(r"C:\code", vec![dir("app", 0)]);
+        project(&mut t, r"C:\code\app");
+        t
+    }
+
+    #[test]
+    fn default_is_review() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("stuff", 0)]).list(r"C:\stuff", vec![file("a.bin", 0, 10)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\stuff\a.bin"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\stuff"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\"), review(RuleId::Default));
+        assert_eq!(i.info(find(&i, r"C:\stuff\a.bin")).unwrap().verdict, Verdict::Review);
+        assert_eq!(i.rule(NodeId(9_999)), None);
+    }
+
+    #[test]
+    fn node_modules_in_a_project_is_safe() {
+        let i = with_project(vec![]).finish(&[]);
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x\index.js"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\code\app"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\code\app\package.json"), review(RuleId::Default));
+        assert_eq!(i.info(find(&i, r"C:\code\app\node_modules")).unwrap().verdict, Verdict::Safe);
+        let root = i.project_root(find(&i, r"C:\code\app\node_modules\x\index.js"));
+        assert_eq!(root, Some(find(&i, r"C:\code\app")));
+        assert_eq!(i.project_root(find(&i, r"C:\code")), None);
+    }
+
+    #[test]
+    fn node_modules_without_proof_is_review() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("a", 0), dir("b", 0)]);
+        // no package.json beside it
+        t.list(r"C:\a", vec![file("notes.txt", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\a\node_modules", vec![file("x.js", 0, 5)]);
+        // a package.json, but no lockfile and no .git anywhere
+        t.list(r"C:\b", vec![file("package.json", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\b\node_modules", vec![file("x.js", 0, 5)]);
+        let i = t.finish(&[]);
+        for path in [r"C:\a\node_modules", r"C:\a\node_modules\x.js", r"C:\b\node_modules", r"C:\b\node_modules\x.js"] {
+            assert_eq!(v(&i, path), review(RuleId::Default), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_package_inside_unproven_node_modules_proves_nothing() {
+        // b has no lockfile and no git, so its node_modules is not proven. A package in it
+        // that ships its own lockfile must not prove the node_modules nested in it.
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("b", 0)]);
+        t.list(r"C:\b", vec![file("package.json", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\b\node_modules", vec![dir("pkg", 0)]);
+        t.list(r"C:\b\node_modules\pkg", vec![file("package.json", 0, 1), file("yarn.lock", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\b\node_modules\pkg\node_modules", vec![file("dep.js", 0, 9)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\b\node_modules\pkg\node_modules"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\b\node_modules"), review(RuleId::Default));
+    }
+
+    #[test]
+    fn a_build_output_folder_that_is_a_project_itself_is_not_safe() {
+        // bin has the .NET layout around it, but holds a project of its own: hand-written work.
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("app", 0)]);
+        t.list(r"C:\app", vec![file("App.csproj", 0, 1), dir("obj", 0), dir("bin", 0)]);
+        t.list(r"C:\app\bin", vec![file("package.json", 0, 1), file("cli.js", 0, 9)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\app\bin"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\app\bin\cli.js"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\app\obj"), safe(RuleId::DotnetOutput));
+    }
+
+    #[test]
+    fn a_known_location_with_a_project_layout_is_not_a_project() {
+        // A known location is never a project, whoever owns it and whatever files it holds.
+        let tools = Zone {
+            owner: Some(Owner { name: "Tools".into(), kind: OwnerKind::Program, confirmed: true }),
+            ..ruled(r"C:\tools", RuleId::Default)
+        };
+        let mut t = Tree::new(r"C:\", vec![tools]);
+        t.list(r"C:\", vec![dir("tools", 0)]);
+        project(&mut t, r"C:\tools");
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\tools\node_modules"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\tools\node_modules\x\index.js"), review(RuleId::Default));
+    }
+
+    #[test]
+    fn a_part_of_a_repository_proves_its_node_modules() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("mono", 0)]);
+        t.list(r"C:\mono", vec![dir(".git", 0), file("package.json", 0, 1), dir("packages", 0)]);
+        t.list(r"C:\mono\packages", vec![dir("web", 0)]);
+        t.list(r"C:\mono\packages\web", vec![file("package.json", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\mono\packages\web\node_modules", vec![file("dep.js", 0, 9)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\mono\packages\web\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\mono\packages\web\node_modules\dep.js"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\mono\packages\web"), review(RuleId::Default));
+    }
+
+    #[test]
+    fn every_build_output_rule_has_a_pass_and_a_near_miss() {
+        use crate::winfs::RawEntry;
+        let f = |name: &str| file(name, 0, 1);
+        let d = |name: &str| dir(name, 0);
+        // (the folder, what is beside it, what is inside it, the rule or none)
+        let cases: Vec<(&str, Vec<RawEntry>, Vec<RawEntry>, Option<RuleId>)> = vec![
+            ("target", vec![f("Cargo.toml")], vec![f(".rustc_info.json"), d("debug")], Some(RuleId::CargoTarget)),
+            ("target", vec![f("Cargo.toml")], vec![f("notes.txt")], None),
+            (".next", vec![f("package.json"), f("package-lock.json")], vec![f("BUILD_ID")], Some(RuleId::NextBuild)),
+            (".next", vec![f("package.json")], vec![f("BUILD_ID")], None),
+            (".turbo", vec![f("turbo.json"), d(".git")], vec![f("a.log")], Some(RuleId::TurboCache)),
+            (".turbo", vec![f("turbo.json"), f("readme.md")], vec![f("a.log")], None),
+            ("obj", vec![f("App.csproj")], vec![f("project.assets.json")], Some(RuleId::DotnetOutput)),
+            ("obj", vec![f("App.sln")], vec![f("project.assets.json")], None),
+            ("bin", vec![f("App.csproj"), d("obj")], vec![f("App.dll")], Some(RuleId::DotnetOutput)),
+            ("bin", vec![f("App.csproj")], vec![f("App.dll")], None),
+            ("__pycache__", vec![f("pyproject.toml")], vec![f("m.cpython-312.pyc")], Some(RuleId::PyCache)),
+            ("__pycache__", vec![f("pyproject.toml")], vec![f("m.pyc"), f("notes.txt")], None),
+            // proof, but no project Memoger found around it
+            ("__pycache__", vec![f("readme.md")], vec![f("m.pyc")], None),
+        ];
+        for (n, (name, mut beside, inside, rule)) in cases.into_iter().enumerate() {
+            let mut t = Tree::new(r"C:\", vec![]);
+            t.list(r"C:\", vec![dir("p", 0)]);
+            beside.push(dir(name, 0));
+            t.list(r"C:\p", beside);
+            let first_inside = inside[0].name.to_string_lossy().into_owned();
+            t.list(&format!(r"C:\p\{name}"), inside);
+            let i = t.finish(&[]);
+            let expected = rule.map_or(review(RuleId::Default), safe);
+            assert_eq!(v(&i, &format!(r"C:\p\{name}")), expected, "case {n}: {name}");
+            assert_eq!(v(&i, &format!(r"C:\p\{name}\{first_inside}")), expected, "case {n}: inside {name}");
+        }
+    }
+
+    #[test]
+    fn an_installed_program_with_a_project_layout_stays_keep() {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Program Files\Foo", RuleId::InstalledProgram)]);
+        t.list(r"C:\", vec![dir("Program Files", 0)]).list(r"C:\Program Files", vec![dir("Foo", 0)]);
+        t.list(r"C:\Program Files\Foo", vec![dir("resources", 0)]).list(r"C:\Program Files\Foo\resources", vec![dir("app", 0)]);
+        t.list(
+            r"C:\Program Files\Foo\resources\app",
+            vec![file("package.json", 0, 1), file("package-lock.json", 0, 1), dir("node_modules", 0)],
+        );
+        t.list(r"C:\Program Files\Foo\resources\app\node_modules", vec![file("x.js", 0, 5)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\Program Files\Foo\resources\app\node_modules"), keep(RuleId::InstalledProgram));
+        assert_eq!(v(&i, r"C:\Program Files\Foo\resources\app\node_modules\x.js"), keep(RuleId::InstalledProgram));
+        assert_eq!(v(&i, r"C:\Program Files\Foo"), keep(RuleId::InstalledProgram));
+    }
+
+    /// `C:\L` is a folder of programs' data holding `name\app`, a project with full proof.
+    fn program_data_with_a_project(name: &str, classifier: Classifier) -> Index {
+        let mut t = Tree::with_classifier(r"C:\", classifier);
+        t.list(r"C:\", vec![dir("L", 0)]).list(r"C:\L", vec![dir(name, 0)]);
+        t.list(&format!(r"C:\L\{name}"), vec![file("data.vhdx", 0, 50), dir("app", 0)]);
+        project(&mut t, &format!(r"C:\L\{name}\app"));
+        t.finish(&[])
+    }
+
+    #[test]
+    fn an_unclaimed_program_folder_with_a_project_layout_is_not_safe() {
+        let i = program_data_with_a_project("Foo", Classifier::new(vec![programs_root(r"C:\L")]));
+        assert_eq!(v(&i, r"C:\L\Foo\app\node_modules"), review(RuleId::Leftover));
+        assert_eq!(v(&i, r"C:\L\Foo\app\node_modules\x\index.js"), review(RuleId::Leftover));
+        assert_eq!(v(&i, r"C:\L\Foo"), review(RuleId::Leftover));
+        assert_eq!(v(&i, r"C:\L"), keep(RuleId::ProgramsRoot));
+        assert_eq!(i.claimed_by(find(&i, r"C:\L\Foo")), None);
+    }
+
+    #[test]
+    fn a_claimed_program_folder_is_keep() {
+        let classifier = Classifier::new(vec![programs_root(r"C:\L")])
+            .with_claims(vec![("Docker Desktop".into(), "Docker Desktop".into())]);
+        let i = program_data_with_a_project("Docker", classifier);
+        assert_eq!(v(&i, r"C:\L\Docker\data.vhdx"), keep(RuleId::ProgramData));
+        assert_eq!(v(&i, r"C:\L\Docker"), keep(RuleId::ProgramData));
+        assert_eq!(v(&i, r"C:\L\Docker\app\node_modules"), keep(RuleId::ProgramData));
+        assert_eq!(i.claimed_by(find(&i, r"C:\L\Docker\data.vhdx")), Some("Docker Desktop"));
+        assert_eq!(i.claimed_by(find(&i, r"C:\L")), None);
+    }
+
+    #[test]
+    fn a_known_cache_is_safe_inside_a_keep_profile() {
+        let mut t = Tree::new(
+            r"C:\",
+            vec![
+                ruled(r"C:\L\Chrome\User Data", RuleId::BrowserProfile),
+                ruled(r"C:\L\Chrome\User Data\*\Cache", RuleId::BrowserCache),
+            ],
+        );
+        t.list(r"C:\", vec![dir("L", 0)]).list(r"C:\L", vec![dir("Chrome", 0)]);
+        t.list(r"C:\L\Chrome", vec![dir("User Data", 0)]).list(r"C:\L\Chrome\User Data", vec![dir("Default", 0)]);
+        t.list(r"C:\L\Chrome\User Data\Default", vec![file("Bookmarks", 0, 3), dir("Cache", 0)]);
+        t.list(r"C:\L\Chrome\User Data\Default\Cache", vec![file("f", 0, 40)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\L\Chrome\User Data\Default\Cache"), safe(RuleId::BrowserCache));
+        assert_eq!(v(&i, r"C:\L\Chrome\User Data\Default\Cache\f"), safe(RuleId::BrowserCache));
+        assert_eq!(v(&i, r"C:\L\Chrome\User Data\Default\Bookmarks"), keep(RuleId::BrowserProfile));
+        assert_eq!(v(&i, r"C:\L\Chrome\User Data\Default"), keep(RuleId::BrowserProfile));
+    }
+
+    #[test]
+    fn a_package_cache_is_safe_and_the_tool_around_it_is_keep() {
+        let mut t = Tree::new(
+            r"C:\",
+            vec![ruled(r"C:\Users\b\.cargo", RuleId::ToolHome), ruled(r"C:\Users\b\.cargo\registry", RuleId::PackageCache)],
+        );
+        t.list(r"C:\", vec![dir("Users", 0)]).list(r"C:\Users", vec![dir("b", 0)]).list(r"C:\Users\b", vec![dir(".cargo", 0)]);
+        t.list(r"C:\Users\b\.cargo", vec![dir("bin", 0), dir("registry", 0), file("config.toml", 0, 1)]);
+        t.list(r"C:\Users\b\.cargo\bin", vec![file("cargo.exe", 0, 30)]);
+        t.list(r"C:\Users\b\.cargo\registry", vec![dir("cache", 0)]);
+        t.list(r"C:\Users\b\.cargo\registry\cache", vec![file("serde.crate", 0, 20)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\Users\b\.cargo\registry"), safe(RuleId::PackageCache));
+        assert_eq!(v(&i, r"C:\Users\b\.cargo\registry\cache\serde.crate"), safe(RuleId::PackageCache));
+        assert_eq!(v(&i, r"C:\Users\b\.cargo"), keep(RuleId::ToolHome));
+        assert_eq!(v(&i, r"C:\Users\b\.cargo\bin\cargo.exe"), keep(RuleId::ToolHome));
+        assert_eq!(v(&i, r"C:\Users\b\.cargo\config.toml"), keep(RuleId::ToolHome));
+    }
+
+    #[test]
+    fn known_safe_locations_are_safe_and_their_neighbours_are_not() {
+        let mut t = Tree::new(
+            r"C:\",
+            vec![
+                programs_root(r"C:\L"),
+                ruled(r"C:\L\CrashDumps", RuleId::CrashDumps),
+                ruled(r"C:\L\Yarn", RuleId::ToolHome),
+                ruled(r"C:\L\Yarn\Cache", RuleId::Unverified),
+            ],
+        );
+        t.list(r"C:\", vec![dir("L", 0)]).list(r"C:\L", vec![dir("CrashDumps", 0), dir("CrashDumpsOld", 0), dir("Yarn", 0)]);
+        t.list(r"C:\L\CrashDumps", vec![file("a.dmp", 0, 9)]).list(r"C:\L\CrashDumpsOld", vec![file("a.dmp", 0, 9)]);
+        t.list(r"C:\L\Yarn", vec![dir("Cache", 0)]).list(r"C:\L\Yarn\Cache", vec![file("x", 0, 9)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\L\CrashDumps\a.dmp"), safe(RuleId::CrashDumps));
+        assert_eq!(v(&i, r"C:\L\CrashDumpsOld\a.dmp"), review(RuleId::Leftover));
+        assert_eq!(v(&i, r"C:\L\Yarn\Cache\x"), review(RuleId::Unverified));
+        assert_eq!(v(&i, r"C:\L\Yarn\Cache"), review(RuleId::Unverified));
+        assert_eq!(v(&i, r"C:\L\Yarn"), keep(RuleId::ToolHome));
+    }
+
+    fn tagged_folders() -> Index {
+        let mut t = Tree::new(
+            r"C:\",
+            vec![ruled(r"C:\Program Files\Foo", RuleId::InstalledProgram), ruled(r"C:\z", RuleId::Default)],
+        );
+        t.list(r"C:\", vec![dir("x", 0), dir("Program Files", 0), dir("z", 0), file("CACHEDIR.TAG", 0, 43)]);
+        t.list(r"C:\x", vec![dir("cache", 0), dir("proj", 0)]);
+        t.list(r"C:\x\cache", vec![file("CACHEDIR.TAG", 0, 43), dir("blobs", 0)]).list(r"C:\x\cache\blobs", vec![file("b", 0, 70)]);
+        t.list(r"C:\x\proj", vec![file("CACHEDIR.TAG", 0, 43), file("package.json", 0, 1)]);
+        t.list(r"C:\Program Files", vec![dir("Foo", 0)]).list(r"C:\Program Files\Foo", vec![dir("cache", 0)]);
+        t.list(r"C:\Program Files\Foo\cache", vec![file("CACHEDIR.TAG", 0, 43)]);
+        t.list(r"C:\z", vec![file("CACHEDIR.TAG", 0, 43)]);
+        for tagged in [r"C:\", r"C:\x\cache", r"C:\x\proj", r"C:\Program Files\Foo\cache", r"C:\z"] {
+            t.tag(tagged);
+        }
+        t.finish(&[])
+    }
+
+    #[test]
+    fn a_cache_tag_makes_a_folder_safe_where_nothing_forbids_it() {
+        let i = tagged_folders();
+        assert_eq!(v(&i, r"C:\x\cache"), safe(RuleId::CacheDirTag));
+        assert_eq!(v(&i, r"C:\x\cache\blobs\b"), safe(RuleId::CacheDirTag));
+        assert_eq!(v(&i, r"C:\Program Files\Foo\cache"), keep(RuleId::InstalledProgram));
+        assert_eq!(v(&i, r"C:\z"), review(RuleId::Default)); // a known location is never a cache by its tag
+        assert_eq!(v(&i, r"C:\x\proj"), review(RuleId::Default)); // it holds a project file
+        assert_eq!(v(&i, r"C:\"), review(RuleId::Default)); // a drive is never a cache
+        assert_eq!(v(&i, r"C:\x"), review(RuleId::Default));
+    }
+
+    #[test]
+    fn a_tagged_python_environment_is_not_safe() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("code", 0)]).list(r"C:\code", vec![dir("app", 0)]);
+        t.list(r"C:\code\app", vec![file("pyproject.toml", 0, 1), dir(".venv", 0)]);
+        t.list(r"C:\code\app\.venv", vec![file("pyvenv.cfg", 0, 1), file("CACHEDIR.TAG", 0, 43), dir("Lib", 0)]);
+        t.list(r"C:\code\app\.venv\Lib", vec![file("site.py", 0, 9)]);
+        t.tag(r"C:\code\app\.venv");
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\code\app\.venv"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\code\app\.venv\Lib\site.py"), review(RuleId::Default));
+    }
+
+    #[test]
+    fn a_cargo_target_is_named_as_such_not_as_a_tagged_cache() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("r", 0)]).list(r"C:\r", vec![file("Cargo.toml", 0, 1), dir("target", 0)]);
+        t.list(r"C:\r\target", vec![file("CACHEDIR.TAG", 0, 43), dir("debug", 0)]).list(r"C:\r\target\debug", vec![file("r.exe", 0, 90)]);
+        t.tag(r"C:\r\target");
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\r\target"), safe(RuleId::CargoTarget));
+        assert_eq!(v(&i, r"C:\r\target\debug\r.exe"), safe(RuleId::CargoTarget));
+    }
+
+    fn cloud_folder() -> Index {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Users\b\OneDrive", RuleId::CloudSynced)]);
+        t.list(r"C:\", vec![dir("Users", 0)]).list(r"C:\Users", vec![dir("b", 0)]).list(r"C:\Users\b", vec![dir("OneDrive", 0)]);
+        t.list(r"C:\Users\b\OneDrive", vec![dir("app", 0), dir("cache", 0), file("cv.docx", 0, 5)]);
+        project(&mut t, r"C:\Users\b\OneDrive\app");
+        t.list(r"C:\Users\b\OneDrive\cache", vec![file("CACHEDIR.TAG", 0, 43)]);
+        t.tag(r"C:\Users\b\OneDrive\cache");
+        t.finish(&[])
+    }
+
+    #[test]
+    fn nothing_in_a_cloud_folder_is_safe() {
+        let i = cloud_folder();
+        for path in [
+            r"C:\Users\b\OneDrive\app\node_modules",
+            r"C:\Users\b\OneDrive\app\node_modules\x\index.js",
+            r"C:\Users\b\OneDrive\cache",
+            r"C:\Users\b\OneDrive\cv.docx",
+            r"C:\Users\b\OneDrive",
+        ] {
+            assert_eq!(v(&i, path), review(RuleId::CloudSynced), "{path}");
+        }
+    }
+
+    #[test]
+    fn your_folders_are_review_and_a_project_in_them_keeps_its_build_output() {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Users\b\Downloads", RuleId::YourFiles)]);
+        t.list(r"C:\", vec![dir("Users", 0)]).list(r"C:\Users", vec![dir("b", 0)]).list(r"C:\Users\b", vec![dir("Downloads", 0)]);
+        t.list(r"C:\Users\b\Downloads", vec![file("clip.mp4", 0, 500), dir("app", 0)]);
+        project(&mut t, r"C:\Users\b\Downloads\app");
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\Users\b\Downloads\clip.mp4"), review(RuleId::YourFiles));
+        assert_eq!(v(&i, r"C:\Users\b\Downloads"), review(RuleId::YourFiles));
+        assert_eq!(v(&i, r"C:\Users\b\Downloads\app\package.json"), review(RuleId::YourFiles));
+        assert_eq!(v(&i, r"C:\Users\b\Downloads\app\node_modules"), safe(RuleId::NodeModules));
+    }
+
+    fn temp_folder(now: i64) -> Index {
+        let old = |e| aged(e, now, 8, 8);
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\L\Temp", RuleId::Temp)]);
+        t.list(r"C:\", vec![dir("L", 0)]).list(r"C:\L", vec![old(dir("Temp", 0))]);
+        t.list(
+            r"C:\L\Temp",
+            vec![
+                old(file("old.tmp", 0, 10)),
+                aged(file("new.tmp", 0, 10), now, 1, 1),
+                aged(file("copied.tmp", 0, 10), now, 30, 0),
+                file("undated.tmp", 0, 10),
+                old(dir("dir", 0)),
+                old(dir("olddir", 0)),
+                old(dir("locked", 0)),
+                old(link("j", r"D:\elsewhere")),
+            ],
+        );
+        t.list(r"C:\L\Temp\dir", vec![old(file("sibling.tmp", 0, 5)), old(dir("deep", 0))]);
+        t.list(r"C:\L\Temp\dir\deep", vec![aged(file("fresh.tmp", 0, 5), now, 0, 0)]);
+        t.list(r"C:\L\Temp\olddir", vec![old(file("a.tmp", 0, 5)), old(dir("sub", 0)), old(link("k", r"D:\elsewhere"))]);
+        t.list(r"C:\L\Temp\olddir\sub", vec![old(file("b.tmp", 0, 5))]);
+        let locked = t.dir_id(r"C:\L\Temp\locked");
+        t.builder.mark_unreadable(locked);
+        t.finish_at(&[], now)
+    }
+
+    #[test]
+    fn temp_files_untouched_for_seven_days_are_safe() {
+        let i = temp_folder(NOW);
+        assert_eq!(v(&i, r"C:\L\Temp\old.tmp"), safe(RuleId::TempOld));
+        assert_eq!(v(&i, r"C:\L\Temp\new.tmp"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\L\Temp\copied.tmp"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\L\Temp\undated.tmp"), review(RuleId::Temp)); // a missing date is never "old"
+        assert_eq!(v(&i, r"C:\L\Temp\dir"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\L\Temp\dir\deep"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\L\Temp\dir\sibling.tmp"), safe(RuleId::TempOld));
+        assert_eq!(v(&i, r"C:\L\Temp\olddir"), safe(RuleId::TempOld));
+        assert_eq!(v(&i, r"C:\L\Temp\olddir\sub\b.tmp"), safe(RuleId::TempOld));
+        assert_eq!(v(&i, r"C:\L\Temp\olddir\k"), safe(RuleId::TempOld)); // a link goes with its folder
+        assert_eq!(v(&i, r"C:\L\Temp\j"), review(RuleId::Link));
+        assert_eq!(v(&i, r"C:\L\Temp\locked"), review(RuleId::Unread));
+        assert_eq!(v(&i, r"C:\L\Temp"), review(RuleId::Temp)); // the Temp folder itself is never removed
+    }
+
+    fn unreadable_folders() -> Index {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Windows", RuleId::System)]);
+        t.list(r"C:\", vec![dir("code", 0), dir("secret", 0), dir("Windows", 0)]).list(r"C:\code", vec![dir("app", 0)]);
+        t.list(r"C:\code\app", vec![file("package.json", 0, 1), file("pnpm-lock.yaml", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\code\app\node_modules", vec![dir("x", 0), dir("locked", 0), link("j", r"D:\elsewhere")]);
+        t.list(r"C:\code\app\node_modules\x", vec![file("index.js", 0, 100)]);
+        t.list(r"C:\Windows", vec![dir("CSC", 0)]);
+        for path in [r"C:\secret", r"C:\code\app\node_modules\locked", r"C:\Windows\CSC"] {
+            let id = t.dir_id(path);
+            t.builder.mark_unreadable(id);
+        }
+        t.finish(&[])
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_never_judged() {
+        let i = unreadable_folders();
+        assert_eq!(v(&i, r"C:\secret"), review(RuleId::Unread));
+        // one inside node_modules: nothing can vouch for the whole of it
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), review(RuleId::Unread));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x\index.js"), review(RuleId::Unread));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\j"), review(RuleId::Unread));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\locked"), review(RuleId::Unread));
+        assert_eq!(
+            i.witnesses(find(&i, r"C:\code\app\node_modules\x")),
+            [Witness { path: r"C:\code\app\node_modules\locked".into(), target: None }]
+        );
+        assert_eq!(v(&i, r"C:\Windows\CSC"), keep(RuleId::System));
+        assert!(i.witnesses(find(&i, r"C:\secret")).is_empty());
+    }
+
+    fn unsafe_inside(inner: RuleId) -> Index {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\code\app\bin\tool", inner)]);
+        t.list(r"C:\", vec![dir("code", 0)]).list(r"C:\code", vec![dir("app", 0)]);
+        t.list(r"C:\code\app", vec![file("App.csproj", 0, 1), dir("obj", 0), dir("bin", 0)]);
+        t.list(r"C:\code\app\obj", vec![file("a.cache", 0, 5)]);
+        t.list(r"C:\code\app\bin", vec![file("App.dll", 0, 20), dir("tool", 0), dir("Debug", 0)]);
+        t.list(r"C:\code\app\bin\tool", vec![file("tool.exe", 0, 30)]);
+        t.list(r"C:\code\app\bin\Debug", vec![file("App.pdb", 0, 7)]);
+        t.finish(&[])
+    }
+
+    #[test]
+    fn something_unsafe_inside_stops_a_safe_folder() {
+        let i = unsafe_inside(RuleId::InstalledProgram);
+        assert_eq!(v(&i, r"C:\code\app\bin"), review(RuleId::HoldsUnsafe));
+        assert_eq!(v(&i, r"C:\code\app\bin\App.dll"), review(RuleId::HoldsUnsafe));
+        assert_eq!(v(&i, r"C:\code\app\bin\Debug\App.pdb"), review(RuleId::HoldsUnsafe));
+        assert_eq!(v(&i, r"C:\code\app\bin\tool"), keep(RuleId::InstalledProgram));
+        assert_eq!(v(&i, r"C:\code\app\bin\tool\tool.exe"), keep(RuleId::InstalledProgram));
+        assert_eq!(v(&i, r"C:\code\app\obj"), safe(RuleId::DotnetOutput)); // its neighbour is untouched
+        let witness = [Witness { path: r"C:\code\app\bin\tool".into(), target: None }];
+        assert_eq!(i.witnesses(find(&i, r"C:\code\app\bin")), witness);
+        assert_eq!(i.witnesses(find(&i, r"C:\code\app\bin\Debug\App.pdb")), witness);
+        assert!(i.witnesses(find(&i, r"C:\code\app\bin\tool")).is_empty(), "the kept thing itself lost nothing");
+        assert!(i.witnesses(find(&i, r"C:\code\app\obj")).is_empty());
+
+        let i = unsafe_inside(RuleId::Unverified);
+        assert_eq!(v(&i, r"C:\code\app\bin"), review(RuleId::HoldsUnsafe));
+        assert_eq!(v(&i, r"C:\code\app\bin\tool"), review(RuleId::Unverified));
+    }
+
+    #[test]
+    fn a_folder_remembers_at_most_five_witnesses() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("app", 0)]);
+        t.list(r"C:\app", vec![file("package.json", 0, 1), file("yarn.lock", 0, 1), dir("node_modules", 0)]);
+        let locked: Vec<String> = (0..8).map(|n| format!("locked{n}")).collect();
+        t.list(r"C:\app\node_modules", locked.iter().map(|n| dir(n, 0)).collect());
+        for name in &locked {
+            let id = t.dir_id(&format!(r"C:\app\node_modules\{name}"));
+            t.builder.mark_unreadable(id);
+        }
+        let i = t.finish(&[]);
+        assert_eq!(i.witnesses(find(&i, r"C:\app\node_modules")).len(), 5);
+    }
+
+    #[test]
+    fn everything_inside_a_safe_folder_is_safe() {
+        let fixtures = [
+            with_project(vec![]).finish(&[]),
+            tagged_folders(),
+            cloud_folder(),
+            temp_folder(NOW),
+            unreadable_folders(),
+            unsafe_inside(RuleId::InstalledProgram),
+            unsafe_inside(RuleId::Unverified),
+            links(),
+            judged_index(NOW),
+        ];
+        for (n, i) in fixtures.iter().enumerate() {
+            for id in (0..i.len() as u32).map(NodeId) {
+                let info = i.info(id).unwrap();
+                let Some(parent) = info.parent else { continue };
+                if i.info(parent).unwrap().verdict == Verdict::Safe {
+                    assert_eq!(info.verdict, Verdict::Safe, "fixture {n}: {:?} is not safe inside a safe folder", i.path(id));
+                }
+            }
+        }
+    }
+
+    fn links() -> Index {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("code", 0), link("j", r"D:\elsewhere")]).list(r"C:\code", vec![dir("app", 0)]);
+        t.list(r"C:\code\app", vec![file("package.json", 0, 1), file("pnpm-lock.yaml", 0, 1), dir("node_modules", 0)]);
+        t.list(r"C:\code\app\node_modules", vec![link("dep", r"C:\code\app\node_modules\.pnpm\dep"), dir(".pnpm", 0)]);
+        t.list(r"C:\code\app\node_modules\.pnpm", vec![dir("dep", 0)]);
+        t.finish(&[])
+    }
+
+    #[test]
+    fn a_link_alone_is_review_and_goes_with_a_safe_folder() {
+        let i = links();
+        assert_eq!(v(&i, r"C:\j"), review(RuleId::Link));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\dep"), safe(RuleId::NodeModules));
+    }
+
+    #[test]
+    fn a_link_inside_a_kept_folder_is_kept() {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Windows", RuleId::System)]);
+        t.list(r"C:\", vec![dir("Windows", 0)]).list(r"C:\Windows", vec![link("j", r"C:\Windows\System32")]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\Windows\j"), keep(RuleId::System));
+    }
+
+    #[test]
+    fn files_windows_keeps_at_the_drive_root_are_keep() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![file("pagefile.sys", 0, 900), file("notes.txt", 0, 1), dir("d", 0)]);
+        t.list(r"C:\d", vec![file("pagefile.sys", 0, 5)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\pagefile.sys"), keep(RuleId::System));
+        assert_eq!(v(&i, r"C:\notes.txt"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\d\pagefile.sys"), review(RuleId::Default)); // only at the root of a drive
+    }
+
+    #[test]
+    fn the_holding_area_is_keep() {
+        let holding = Zone {
+            path: r"*\Memoger Holding".into(),
+            category: Some(Category::Holding),
+            owner: Some(Owner { name: "Memoger".into(), kind: OwnerKind::Memoger, confirmed: true }),
+            child_owner: false,
+            tool_homes: false,
+            rule: RuleId::HoldingArea,
+        };
+        let mut t = Tree::new(r"D:\", vec![holding]);
+        t.list(r"D:\", vec![dir("Memoger Holding", 0)]);
+        t.list(r"D:\Memoger Holding", vec![file("journal.jsonl", 0, 2), dir("000001", 0)]);
+        t.list(r"D:\Memoger Holding\000001", vec![dir("node_modules", 0), file("package.json", 0, 1), file("yarn.lock", 0, 1)]);
+        t.list(r"D:\Memoger Holding\000001\node_modules", vec![file("x.js", 0, 100)]);
+        let i = t.finish(&[]);
+        for path in [
+            r"D:\Memoger Holding",
+            r"D:\Memoger Holding\journal.jsonl",
+            r"D:\Memoger Holding\000001\node_modules",
+            r"D:\Memoger Holding\000001\node_modules\x.js",
+        ] {
+            assert_eq!(v(&i, path), keep(RuleId::HoldingArea), "{path}");
+            assert_eq!(i.info(find(&i, path)).unwrap().category, Category::Holding, "{path}");
+        }
+        assert_eq!(i.totals().category_bytes[Category::Holding.index()], 104);
+    }
+
+    #[test]
+    fn a_folder_scanned_alone_keeps_its_verdict() {
+        let whole = with_project(vec![]).finish(&[]);
+        let above = whole.inherited(find(&whole, r"C:\code\app\node_modules\x")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\code\app\node_modules\x", Classifier::new(vec![]), above);
+        alone.list(r"C:\code\app\node_modules\x", vec![file("index.js", 0, 100), dir("lib", 0)]);
+        alone.list(r"C:\code\app\node_modules\x\lib", vec![file("a.js", 0, 4)]);
+        let i = alone.finish(&[]);
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x\index.js"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x\lib\a.js"), safe(RuleId::NodeModules));
+    }
+
+    #[test]
+    fn a_temp_folder_scanned_alone_is_judged_again_from_the_dates() {
+        let whole = temp_folder(NOW);
+        assert_eq!(v(&whole, r"C:\L\Temp\olddir"), safe(RuleId::TempOld));
+        let above = whole.inherited(find(&whole, r"C:\L\Temp\olddir")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\L\Temp\olddir", Classifier::new(vec![]), above.clone());
+        alone.list(r"C:\L\Temp\olddir", vec![aged(file("a.tmp", 0, 5), NOW, 8, 8), aged(file("today.tmp", 0, 5), NOW, 0, 0)]);
+        let i = alone.finish_at(&[], NOW);
+        assert_eq!(v(&i, r"C:\L\Temp\olddir"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\L\Temp\olddir\today.tmp"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\L\Temp\olddir\a.tmp"), safe(RuleId::TempOld));
+
+        // Still old: the folder's own dates came along from the earlier scan.
+        let mut alone = Tree::inheriting(r"C:\L\Temp\olddir", Classifier::new(vec![]), above);
+        alone.list(r"C:\L\Temp\olddir", vec![aged(file("a.tmp", 0, 5), NOW, 8, 8)]);
+        let i = alone.finish_at(&[], NOW);
+        assert_eq!(v(&i, r"C:\L\Temp\olddir"), safe(RuleId::TempOld));
+
+        // The Temp folder itself, scanned alone, is still the Temp folder.
+        let above = whole.inherited(find(&whole, r"C:\L\Temp")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\L\Temp", Classifier::new(vec![]), above);
+        alone.list(r"C:\L\Temp", vec![aged(file("old.tmp", 0, 10), NOW, 8, 8)]);
+        let i = alone.finish_at(&[], NOW);
+        assert_eq!(v(&i, r"C:\L\Temp"), review(RuleId::Temp));
+        assert_eq!(v(&i, r"C:\L\Temp\old.tmp"), safe(RuleId::TempOld));
+    }
+
+    #[test]
+    fn a_review_folder_scanned_alone_does_not_turn_safe() {
+        let whole = judged_index(NOW);
+        let above = whole.inherited(find(&whole, r"C:\media")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\media", Classifier::new(vec![]), above);
+        alone.list(r"C:\media", vec![file("clip.mp4", 0, 500)]);
+        let i = alone.finish(&[]);
+        assert_eq!(v(&i, r"C:\media"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\media\clip.mp4"), review(RuleId::Default));
+
+        // A project folder scanned alone still proves its node_modules from its own listing.
+        let above = whole.inherited(find(&whole, r"C:\code\app")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\code\app", Classifier::new(vec![]), above);
+        project(&mut alone, r"C:\code\app");
+        let i = alone.finish(&[]);
+        assert_eq!(v(&i, r"C:\code\app"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), safe(RuleId::NodeModules));
+
+        // A kept folder scanned alone is still kept, and so is what a claim made Keep.
+        let above = whole.inherited(find(&whole, r"C:\Windows")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\Windows", Classifier::new(vec![]), above);
+        alone.list(r"C:\Windows", vec![file("notepad.exe", 0, 50)]);
+        assert_eq!(v(&alone.finish(&[]), r"C:\Windows\notepad.exe"), keep(RuleId::System));
+    }
+
+    #[test]
+    fn a_claim_survives_a_scan_of_the_folder_alone() {
+        let classifier = Classifier::new(vec![programs_root(r"C:\L")])
+            .with_claims(vec![("Docker Desktop".into(), "Docker Desktop".into())]);
+        let whole = program_data_with_a_project("Docker", classifier);
+        let above = whole.inherited(find(&whole, r"C:\L\Docker")).unwrap();
+        let mut alone = Tree::inheriting(r"C:\L\Docker", Classifier::new(vec![]), above);
+        alone.list(r"C:\L\Docker", vec![file("data.vhdx", 0, 50)]);
+        let i = alone.finish(&[]);
+        assert_eq!(v(&i, r"C:\L\Docker\data.vhdx"), keep(RuleId::ProgramData));
+        assert_eq!(i.claimed_by(find(&i, r"C:\L\Docker\data.vhdx")), Some("Docker Desktop"));
+    }
+
+    #[test]
+    fn a_scan_that_starts_below_a_known_location_still_knows_it() {
+        let zones = vec![programs_root(r"C:\L"), ruled(r"C:\L\CrashDumps", RuleId::CrashDumps)];
+        let mut t = Tree::new(r"C:\L\Foo\data", zones.clone());
+        t.list(r"C:\L\Foo\data", vec![file("a.db", 0, 9)]);
+        assert_eq!(v(&t.finish(&[]), r"C:\L\Foo\data\a.db"), review(RuleId::Leftover));
+        let mut t = Tree::new(r"C:\L\CrashDumps", zones);
+        t.list(r"C:\L\CrashDumps", vec![file("a.dmp", 0, 9)]);
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\L\CrashDumps"), safe(RuleId::CrashDumps));
+        assert_eq!(v(&i, r"C:\L\CrashDumps\a.dmp"), safe(RuleId::CrashDumps));
+    }
+
+    #[test]
+    fn judged_index_is_as_documented() {
+        let i = judged_index(NOW);
+        assert_eq!(v(&i, r"C:\code\app"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\code\app\src\main.ts"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\code\app\node_modules"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\code\app\node_modules\x\index.js"), safe(RuleId::NodeModules));
+        assert_eq!(v(&i, r"C:\Windows\notepad.exe"), keep(RuleId::System));
+        assert_eq!(v(&i, r"C:\media\clip.mp4"), review(RuleId::Default));
+        assert_eq!(v(&i, r"C:\j"), review(RuleId::Link));
+        assert_eq!(i.info(find(&i, r"C:\code\app\node_modules")).unwrap().disk_size, 100);
+        assert_eq!(i.info(find(&i, r"C:\")).unwrap().disk_size, 662);
+    }
+
+    #[test]
+    fn a_builder_can_start_from_what_an_earlier_scan_knew() {
+        // The plain builder call the scanner makes, without the fixture's help.
+        let whole = with_project(vec![]).finish(&[]);
+        let above = whole.inherited(find(&whole, r"C:\code\app\node_modules")).unwrap();
+        let mut builder = IndexBuilder::inheriting(r"C:\code\app\node_modules".into(), Classifier::new(vec![]), above);
+        let root = builder.root();
+        builder.add_listing(root, vec![file("a.js", 0, 3)]);
+        let i = builder.finish(&[], 0);
+        assert_eq!(v(&i, r"C:\code\app\node_modules\a.js"), safe(RuleId::NodeModules));
+    }
+}

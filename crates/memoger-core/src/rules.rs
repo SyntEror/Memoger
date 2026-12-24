@@ -401,6 +401,13 @@ pub fn build_output(name: &str, beside: &Markers, inside: &Markers, in_repo: boo
     }
 }
 
+/// The folder names `build_output` knows. Asked first, so only those folders have their
+/// listings read for proof.
+pub fn may_be_build_output(name: &str) -> bool {
+    const NAMES: [&str; 7] = ["node_modules", "target", ".next", ".turbo", "obj", "bin", "__pycache__"];
+    NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// The command that brings `node_modules` back, from the lockfile beside it.
 pub fn install_command(lockfile: Option<&str>) -> &'static str {
     match lockfile.map(str::to_ascii_lowercase).as_deref() {
