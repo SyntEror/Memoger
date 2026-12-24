@@ -131,6 +131,13 @@ it("keeps a running total that is the Frees of the whole selection", async () =>
   expect(screen.queryByText(/on the removal list/)).toBeNull();
 });
 
+it("works the total out once when several rows are picked in a row", async () => {
+  await pick(3);
+  await screen.findByText(formatBytes(123));
+  expect(mocked.reviewRemoval).toHaveBeenCalledTimes(1);
+  expect(mocked.reviewRemoval).toHaveBeenCalledWith(1, [1, 2, 3]);
+});
+
 it("lists what the app cannot vouch for apart, and needs a tick for it", async () => {
   reviewIs({ safe: [line(1)], review: [line(2, { verdict: "review", reason: "No installed program claims this.", comesBack: null })] });
   const dialog = await openReview(2);

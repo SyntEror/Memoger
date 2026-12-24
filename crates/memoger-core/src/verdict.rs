@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::index::{Arena, NONE, NodeKind, Witness};
 use crate::rules::{Markers, RuleId, Verdict, build_output, may_be_build_output};
 use crate::zone::{OwnerKind, SYSTEM_ROOT_FILES};
@@ -287,14 +289,26 @@ pub(crate) fn links_into(arena: &Arena, id: u32) -> (Vec<u32>, Vec<&Witness>) {
     let inside = |target: Option<String>| {
         target.is_some_and(|t| t.strip_prefix(item.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
     };
-    let here = arena.link_targets.iter().filter(|(link, target)| {
-        inside(target_key(target, || folder_of(arena, *link))) && *link != id && !arena.is_under(*link, &[id])
+    // Every link by the key of its target, sorted, so what points into a folder stands
+    // together. Built when first asked for: reading every link again took 50 ms an item.
+    let by_target = arena.links_by_target.get_or_init(|| {
+        let keyed = arena.link_targets.par_iter().filter_map(|(link, target)| Some((target_key(target, || folder_of(arena, *link))?, *link)));
+        let mut keyed: Vec<(String, u32)> = keyed.collect();
+        keyed.par_sort_unstable();
+        keyed
     });
+    let from = |start: &str| by_target.partition_point(|(target, _)| target.as_str() < start);
+    let below = format!(r"{item}\");
+    let at = by_target[from(&item)..].iter().take_while(|(target, _)| *target == item);
+    let within = by_target[from(&below)..].iter().take_while(|(target, _)| target.starts_with(&below));
+    let mut here: Vec<u32> = at.chain(within).map(|(_, link)| *link).collect();
+    here.retain(|&link| link != id && !arena.is_under(link, &[id]));
+    here.sort_unstable();
     let earlier = arena.outside_links.iter().filter(|link| {
         let target = link.target.as_deref().unwrap_or_default();
         inside(target_key(target, || folder_of_path(&link.path)))
     });
-    (here.map(|(link, _)| *link).collect(), earlier.collect())
+    (here, earlier.collect())
 }
 
 /// A link from elsewhere into a Safe folder means something depends on it: the folder, and

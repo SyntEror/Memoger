@@ -150,12 +150,16 @@ export function useMemoger() {
     setBasketFrees(null);
     if (scan === undefined || !basket.length) return;
     let current = true;
-    api.reviewRemoval(scan, basket).then(
-      (review) => current && setBasketFrees(review.frees),
-      (error) => current && report(error),
-    );
+    // A moment after the picking stops: a long list takes seconds to work out.
+    const timer = setTimeout(() => {
+      api.reviewRemoval(scan, basket).then(
+        (review) => current && setBasketFrees(review.frees),
+        (error) => current && report(error),
+      );
+    }, 250);
     return () => {
       current = false;
+      clearTimeout(timer);
     };
   }, [scan, basket, report]);
 

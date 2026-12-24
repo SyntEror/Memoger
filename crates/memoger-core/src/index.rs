@@ -274,6 +274,8 @@ pub(crate) struct Arena {
     pub(crate) root_rule: Option<RuleId>,
     /// The scan starts inside something in a Temp folder that an earlier scan found in use.
     pub(crate) root_in_use: bool,
+    /// `link_targets` the other way round. Filled in by `verdict::links_into`.
+    pub(crate) links_by_target: std::sync::OnceLock<Vec<(String, u32)>>,
     /// What cost a folder its Safe verdict, by that folder.
     pub(crate) witnesses: HashMap<u32, Vec<Witness>>,
     pub(crate) shared: Shared,
@@ -441,6 +443,7 @@ impl IndexBuilder {
                 rules: Vec::new(),
                 root_rule: None,
                 root_in_use: false,
+                links_by_target: Default::default(),
                 witnesses: HashMap::new(),
                 shared: Shared::default(),
             },
