@@ -27,7 +27,7 @@ like a polished paid app all the same.
 
 ## What it does today
 
-This is step 1 of three: see everything.
+This is steps 1 and 2 of three: see everything, and know what is safe.
 
 - **Scan** a whole internal NTFS drive, or one folder on its own. Totals, the largest
   folders and the drive bar fill in while the scan runs, and a scan can be cancelled.
@@ -45,17 +45,30 @@ This is step 1 of three: see everything.
   `package.json` or `Cargo.toml`), a tool's cache (npm, pnpm, cargo and others), or you
   (Documents, Downloads, Pictures and the like). An owner matched by name only is marked
   "likely".
-- **A list to go through everything.** Four views: Folders (open a folder to go down a
-  level, with a trail back up), All files, Biggest files, and Grouped by category, owner,
-  file type or age. Sort by size, date modified, date created, last opened, name or the
+- **A list to go through everything.** Five views: Folders (open a folder to go down a
+  level, with a trail back up), All files, Biggest files, Grouped by category, owner,
+  file type, age or verdict, and Safe to remove. Sort by size, date modified, date created, last opened, name or the
   number of items inside. Filter by category, minimum size, when it was last modified, or
   text in the name or folder. The list works from the keyboard.
 - **A detail panel** for the selected row: full path, size on disk, what is inside it by
   category, owner, dates, where a link points, and a note when a file is shared with
   another location.
+- **A verdict on every item**, with the reason and the proof on this PC it rests on.
+  *Safe*: a cache, build output or crash dump that a named program makes again, with the
+  way it comes back. *Review*: Memoger cannot vouch for it, so you decide. *Keep*: part of
+  Windows or of something installed, which cannot be removed here. Whatever no rule covers
+  is Review, never Safe. "Safe to remove" lists what is safe, largest saving first.
+- **What removing something really frees.** A file that also has a name elsewhere, as in a
+  pnpm `node_modules`, gives nothing back until its last name goes. The figure says so and
+  names the other places.
+- **A removal list and a holding area.** Nothing moves before you confirm it in a review
+  that sets apart what Memoger cannot vouch for. Each item is read again right before it
+  moves, and refused if its proof is gone. It moves to a `Memoger Holding` folder on the
+  same drive, not the Recycle Bin, and can be put back exactly where it was. The space
+  comes back when you delete it there for good, which asks again.
 - **Open in File Explorer** for any row.
-- **Its own title bar and menu** in place of the one Windows draws: File, View, Sort and
-  Help, each entry something the window already does. See
+- **Its own title bar and menu** in place of the one Windows draws: File, View, Remove, Sort
+  and Help, each entry something the window already does. See
   [The window and its menu](#the-window-and-its-menu).
 - Light and dark, following Windows.
 
@@ -77,8 +90,9 @@ are at the right.
 
 | Menu | What is in it |
 | --- | --- |
-| **File** | Scan a drive, scan only the selected folder, cancel a scan, open the selected item in File Explorer, exit |
-| **View** | Folders, All files, Biggest files, Grouped, and up one level |
+| **File** | Scan a drive, scan again, scan only the selected folder, cancel a scan, open the selected item in File Explorer, exit |
+| **View** | Folders, All files, Biggest files, Grouped, Safe to remove, and up one level |
+| **Remove** | Add to or take off the removal list, review and remove, clear the list, put back what was just moved, open the holding area |
 | **Sort** | What to sort by, and descending or ascending |
 | **Help** | About Memoger |
 
@@ -88,11 +102,12 @@ sort order the list is in.
 | Key | What it does |
 | --- | --- |
 | `Alt` or `F10` | Go to the menu bar. `Alt` again or `Esc` leaves it |
-| `Alt` + `F`, `V`, `S` or `H` | Open that menu |
+| `Alt` + `F`, `V`, `R`, `S` or `H` | Open that menu |
 | Arrow keys, `Home`, `End` | Move along the bar and inside a menu |
 | `Enter` or `Space` | Choose the entry |
 | `Esc` | Close the menu, then leave the bar |
-| `Ctrl` + `1`, `2`, `3`, `4` | Folders, All files, Biggest files, Grouped |
+| `Ctrl` + `1` to `5` | Folders, All files, Biggest files, Grouped, Safe to remove |
+| `Space` in the list | Add the selected item to the removal list, or take it off |
 | `Alt` + `Up` | Up one level |
 | `Ctrl` + `E` | Open the selected item in File Explorer |
 | `Alt` + `F4` | Exit |
@@ -104,30 +119,31 @@ still maximizes and restores the window, and `Alt` + `Space` still opens the win
 
 ## What it does not do yet
 
-- **It removes nothing, and it does not say what is safe to remove.** That is step 2:
-  a verdict with a stated reason for each item, a removal list, and a holding area that
-  removed items move to so that every removal can be undone.
 - Step 3 is smart views: large and untouched, developer leftovers by project, duplicates,
   what grew since an earlier scan, and a reclaim goal.
 - There is no treemap or other diagram. That is a choice, not a gap.
 
 The whole design, including the parts not built yet, is in
 [docs/superpowers/specs/2026-12-23-memoger-design.md](docs/superpowers/specs/2026-12-23-memoger-design.md).
-The plan step 1 was built from is in
-[docs/superpowers/plans/2026-12-23-memoger-step1-see-everything.md](docs/superpowers/plans/2026-12-23-memoger-step1-see-everything.md).
+The plans steps 1 and 2 were built from are in
+[docs/superpowers/plans](docs/superpowers/plans).
 
 ## Safety
 
-- **Read-only.** Memoger does not write, move or delete anything on the drive it scans.
-  The scanner reads folder listings and never opens a file's contents, which also keeps
-  cloud-only files from being downloaded. A scan lives in memory and is gone when the app
-  closes.
+- **Scanning changes nothing.** The scanner reads folder listings. The only files it opens
+  are small records: the lists of installed games, and the first bytes of a `CACHEDIR.TAG`.
+  A scan lives in memory and is gone when the app closes.
+- **Removing is a move you confirm.** An item moves in one step on the same drive; nothing
+  is copied, nothing is overwritten, and putting back is refused when something else is in
+  its place. A journal in the holding folder settles a move that was interrupted. Only
+  "Delete for good" in the holding area deletes, and it cannot be undone.
+- **Removal is off as administrator**, where Windows would no longer refuse a mistake.
 - **No network.** The content-security policy allows no remote origin, and the app ships
   no HTTP, shell, file-system or dialog plugin. Tests in
   [src-tauri/tests/lockdown.rs](src-tauri/tests/lockdown.rs) fail if that changes.
 - **Links are never followed.** Junctions, symbolic links and mount points are listed as
   links with the place they point to. Nothing behind them is counted or opened.
-- **A narrow interface.** The window can call seven commands of Memoger's own, the four
+- **A narrow interface.** The window can call thirteen commands of Memoger's own, the four
   window calls its title bar needs (drag, minimize, maximize or restore, close), and
   nothing else. It names items by id, never by path, and "Open in File Explorer" passes
   the path as an argument, not through a shell.
@@ -188,17 +204,24 @@ crates/memoger-core/      the scanner, the index and the queries; no interface c
   src/winfs.rs            reads folder listings from Windows (the only unsafe code)
   src/scan.rs             the parallel walk of a drive or folder
   src/index.rs            the tree: sizes, hard links, categories, owners
+  src/rules.rs            the table of rules: what is safe, what must be kept
+  src/verdict.rs          which rule each item falls under, from what is on the drive
+  src/explain.rs          the reason, the proof and the way back, in words
+  src/frees.rs            what removing something really gives back
+  src/holding.rs          the holding area and its journal
+  src/remove.rs           reads an item again, then moves it
   src/query.rs            sort, group, filter, one page of rows at a time
   src/category.rs         the twelve categories
   src/zone.rs, detect/    known folders, installed programs, games
   src/volume.rs           drives and the used-space check
   examples/scan.rs        command-line scan with timings
-src-tauri/                the app shell: seven commands, state, security settings
+src-tauri/                the app shell: thirteen commands, state, security settings
 src/                      the interface: React and TypeScript
   components/TitleBar.tsx the window's own bar and the About dialog
   components/MenuBar.tsx  the menu bar and its keyboard handling
+  components/Dialog.tsx   the one dialog every popup uses
   styles/tokens.css       colours, type and spacing
-docs/superpowers/         the design and the step 1 plan
+docs/superpowers/         the design and the plans for steps 1 and 2
 docs/brand/               the icon and banner (SVG sources and exports)
 ```
 
