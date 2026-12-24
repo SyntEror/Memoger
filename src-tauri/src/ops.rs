@@ -238,12 +238,34 @@ pub fn list_held(state: &AppState) -> HeldList {
                 list.items.extend(items.into_iter().map(|item| HeldEntry { at: HeldRef { drive, id: item.id }, item }));
                 list.settled.extend(settled);
             }
+            Err(why) => {
+                list.unusable.push(format!("{}: {why}", holding.folder().display()));
+                continue;
+            }
+        }
+        match holding.strays() {
+            Ok(strays) if strays.is_empty() => {}
+            Ok(strays) => list.unusable.push(lost_track_of(&strays)),
             Err(why) => list.unusable.push(format!("{}: {why}", holding.folder().display())),
         }
     }
     list.size = list.items.iter().map(|held| held.item.size).sum();
     list.frees = list.items.iter().map(|held| held.item.frees).sum();
     list
+}
+
+/// What the owner reads when the journal no longer says where held things came from.
+fn lost_track_of(strays: &[PathBuf]) -> String {
+    const NAMED: usize = 5;
+    let mut names: Vec<String> = strays.iter().take(NAMED).map(|path| path.display().to_string()).collect();
+    if strays.len() > NAMED {
+        names.push(format!("{} more", strays.len() - NAMED));
+    }
+    format!(
+        "Memoger's record of where these came from is damaged or missing, so it cannot put them back or delete them. \
+         They are still there; you can move them out in File Explorer: {}.",
+        names.join(", ")
+    )
 }
 
 /// Puts items back where they came from. Never overwrites.
@@ -765,6 +787,20 @@ mod tests {
         assert!(list.items.is_empty());
         assert_eq!(list.unusable.len(), 1);
         assert!(list.unusable[0].starts_with(&*r.tmp.path().join("Held").to_string_lossy()), "{:?}", list.unusable);
+    }
+
+    #[test]
+    fn held_things_the_journal_lost_are_named_to_the_owner() {
+        let r = real();
+        r.remove(&[r"app\node_modules"]);
+        let held = r.tmp.path().join("Held");
+        std::fs::remove_file(held.join("journal.jsonl")).unwrap();
+        let list = list_held(&r.state);
+        assert!(list.items.is_empty());
+        assert_eq!(list.unusable.len(), 1);
+        let place = held.join(r"items\1\node_modules");
+        assert!(list.unusable[0].contains(&*place.to_string_lossy()), "{:?}", list.unusable);
+        assert!(place.exists());
     }
 
     #[test]

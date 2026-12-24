@@ -22,9 +22,9 @@ const WITNESSES: usize = 5;
 const FRESH: u8 = 1;
 /// Something in the folder, at any depth, is a folder Windows would not list.
 const UNREAD: u8 = 2;
-/// In a Temp folder: this folder is, or is part of, one thing that is still in use. A folder
-/// that holds files is one thing (a clone, an unpacked program): how old one part of it is
-/// says nothing about whether the rest needs it. A folder of folders only is not.
+/// In a Temp folder: this folder is, or is part of, one thing that is still in use. Whatever
+/// sits directly in Temp is one thing (a clone, an unpacked program): how old one part of it
+/// is says nothing about whether the rest needs it.
 const IN_USE: u8 = 4;
 
 /// Gives every item its rule. `IndexBuilder::finish` calls it once every size is settled.
@@ -58,8 +58,7 @@ pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
             continue;
         }
         let around = if node.parent == NONE { arena.root_in_use } else { holds[node.parent as usize] & IN_USE != 0 };
-        let holds_files = || arena.children(id as u32).iter().any(|c| arena.nodes[c.0 as usize].kind() == NodeKind::File);
-        if around || (holds[id] & (FRESH | UNREAD) != 0 && holds_files()) {
+        if around || holds[id] & (FRESH | UNREAD) != 0 {
             holds[id] |= IN_USE;
         }
     }
@@ -90,19 +89,12 @@ pub(crate) fn judge(arena: &mut Arena, now_s: u32) {
 /// Whether a folder in Temp is part of something in use, for a scan of that folder alone, which
 /// cannot see the rest of it. The same answer `judge` came to.
 pub(crate) fn in_use_around(arena: &Arena, id: u32) -> bool {
-    let mut at = arena.nodes[id as usize].parent;
-    while at != NONE {
-        let dir = &arena.dirs[arena.nodes[at as usize].dir as usize];
-        if dir.ctx.rule != RuleId::Temp || dir.ctx.zone_root {
-            return false;
-        }
-        let holds_files = arena.children(at).iter().any(|c| arena.nodes[c.0 as usize].kind() == NodeKind::File);
-        if holds_files && RuleId::from_u8(arena.rules[at as usize]).verdict() != Verdict::Safe {
-            return true;
-        }
-        at = arena.nodes[at as usize].parent;
+    let around = arena.nodes[id as usize].parent;
+    if around == NONE {
+        return arena.root_in_use;
     }
-    arena.root_in_use
+    let ctx = &arena.dirs[arena.nodes[around as usize].dir as usize].ctx;
+    ctx.rule == RuleId::Temp && !ctx.zone_root && RuleId::from_u8(arena.rules[around as usize]).verdict() != Verdict::Safe
 }
 
 /// What a folder's listing says, from the names in it.
@@ -185,8 +177,9 @@ fn decide(arena: &Arena, rules: &[u8], holds: &[u8], beside: &mut (u32, Markers)
             }
         }
     }
-    // The maker's own mark. Not on a known location, a drive, a project or a Python environment.
-    if node.is_cache_tagged() && !own.zone_root && !(parent == NONE && drive_root) {
+    // The maker's own mark. Not on a known location, a drive, a project or a Python environment,
+    // and not under `Leftover`, where nobody can say whose mark it is.
+    if base != Leftover && node.is_cache_tagged() && !own.zone_root && !(parent == NONE && drive_root) {
         let inside = markers(arena, id);
         if !inside.project_marker && !inside.pyvenv_cfg {
             return CacheDirTag;
@@ -269,46 +262,116 @@ fn target_key(target: &str, folder: impl FnOnce() -> String) -> Option<String> {
     Some(parts.join("\\").to_lowercase())
 }
 
-/// The folder a link of this scan sits in.
-fn folder_of(arena: &Arena, link: u32) -> String {
-    arena.path(arena.nodes[link as usize].parent).to_string_lossy().into_owned()
+/// Every link the scan knows of: its own by id, then, numbered after the last item, those an
+/// earlier scan handed down.
+fn all_links(arena: &Arena) -> Vec<u32> {
+    let handed_down = (0..arena.outside_links.len()).map(|at| (arena.nodes.len() + at) as u32);
+    arena.link_targets.iter().map(|(link, _)| *link).chain(handed_down).collect()
 }
 
-/// The folder a link an earlier scan handed down sits in, from its path.
-fn folder_of_path(link: &str) -> String {
-    Path::new(link).parent().map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default()
+/// The link an earlier scan handed down, or `None` for one of this scan.
+fn handed_down(arena: &Arena, link: u32) -> Option<&Witness> {
+    arena.outside_links.get((link as usize).checked_sub(arena.nodes.len())?)
 }
 
-/// The links outside an item that point at it or into it: those of this scan in id order,
-/// then those an earlier scan handed down.
-pub(crate) fn links_into(arena: &Arena, id: u32) -> (Vec<u32>, Vec<&Witness>) {
+fn witness(arena: &Arena, link: u32) -> Witness {
+    handed_down(arena, link).cloned().unwrap_or_else(|| Witness {
+        path: arena.path(link).to_string_lossy().into_owned(),
+        target: arena.link_target(link).map(str::to_owned),
+    })
+}
+
+/// Where a link itself says it points, as a key.
+fn points_at(arena: &Arena, link: u32) -> Option<String> {
+    match handed_down(arena, link) {
+        Some(link) => target_key(link.target.as_deref()?, || {
+            Path::new(&link.path).parent().map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default()
+        }),
+        None => target_key(arena.link_target(link)?, || {
+            arena.path(arena.nodes[link as usize].parent).to_string_lossy().into_owned()
+        }),
+    }
+}
+
+/// Where each link is and where it points, both as keys: what a path turns into on the way.
+fn turns(arena: &Arena, links: &[u32]) -> HashMap<String, String> {
+    let turn = |&link: &u32| {
+        let path = handed_down(arena, link).map_or_else(|| key(&arena.path(link)), |link| key(Path::new(&link.path)));
+        Some((path, points_at(arena, link)?))
+    };
+    links.par_iter().filter_map(turn).collect()
+}
+
+/// Every place a link leads to. The path it names may itself go through a link, and that one
+/// through another; whatever is on the way is needed as much as the end of it.
+fn leads_to(arena: &Arena, turns: &HashMap<String, String>, link: u32) -> Vec<String> {
+    /// Windows gives up on a path after 63 links.
+    const TURNS: usize = 63;
+    let mut places: Vec<String> = points_at(arena, link).into_iter().collect();
+    while let Some(at) = places.last().filter(|_| places.len() <= TURNS) {
+        let ends = at.match_indices('\\').map(|(end, _)| end).chain([at.len()]);
+        let next = ends.into_iter().find_map(|end| Some(format!("{}{}", turns.get(&at[..end])?, &at[end..])));
+        match next {
+            Some(next) if !places.contains(&next) => places.push(next),
+            _ => break,
+        }
+    }
+    places
+}
+
+/// Whether the place `key` is the folder `folder` or something in it.
+fn is_in(key: &str, folder: &str) -> bool {
+    key.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+/// The links outside an item that lead to it or into it: those of this scan in id order,
+/// then those an earlier scan handed down. The first `limit` of them, and how many there are.
+pub(crate) fn links_into(arena: &Arena, id: u32, limit: usize) -> (Vec<Witness>, usize) {
     if id as usize >= arena.nodes.len() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), 0);
     }
     let item = key(&arena.path(id));
-    let inside = |target: Option<String>| {
-        target.is_some_and(|t| t.strip_prefix(item.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
-    };
-    // Every link by the key of its target, sorted, so what points into a folder stands
-    // together. Built when first asked for: reading every link again took 50 ms an item.
-    let by_target = arena.links_by_target.get_or_init(|| {
-        let keyed = arena.link_targets.par_iter().filter_map(|(link, target)| Some((target_key(target, || folder_of(arena, *link))?, *link)));
-        let mut keyed: Vec<(String, u32)> = keyed.collect();
-        keyed.par_sort_unstable();
-        keyed
+    // Every link by the places it leads to, sorted, so what leads into a folder stands
+    // together. Built when first asked for: a review asks for a hundred items at once.
+    let by_place = arena.links_by_place.get_or_init(|| {
+        let links = all_links(arena);
+        let turns = turns(arena, &links);
+        let places = links.par_iter().flat_map_iter(|&link| leads_to(arena, &turns, link).into_iter().map(move |at| (at, link)));
+        let mut places: Vec<(String, u32)> = places.collect();
+        places.par_sort_unstable();
+        places
     });
-    let from = |start: &str| by_target.partition_point(|(target, _)| target.as_str() < start);
+    let from = |start: &str| by_place.partition_point(|(place, _)| place.as_str() < start);
     let below = format!(r"{item}\");
-    let at = by_target[from(&item)..].iter().take_while(|(target, _)| *target == item);
-    let within = by_target[from(&below)..].iter().take_while(|(target, _)| target.starts_with(&below));
-    let mut here: Vec<u32> = at.chain(within).map(|(_, link)| *link).collect();
-    here.retain(|&link| link != id && !arena.is_under(link, &[id]));
-    here.sort_unstable();
-    let earlier = arena.outside_links.iter().filter(|link| {
-        let target = link.target.as_deref().unwrap_or_default();
-        inside(target_key(target, || folder_of_path(&link.path)))
+    let at = by_place[from(&item)..].iter().take_while(|(place, _)| *place == item);
+    let within = by_place[from(&below)..].iter().take_while(|(place, _)| place.starts_with(&below));
+    let mut links: Vec<u32> = at.chain(within).map(|(_, link)| *link).collect();
+    links.retain(|&link| handed_down(arena, link).is_some() || (link != id && !arena.is_under(link, &[id])));
+    links.sort_unstable();
+    links.dedup();
+    (links.iter().take(limit).map(|&link| witness(arena, link)).collect(), links.len())
+}
+
+/// The links a scan of this folder alone has to know of: those that lead into it, and those
+/// that lead to a folder around it, since a link inside may go out through one and back in.
+pub(crate) fn links_to_hand_down(arena: &Arena, id: u32) -> Vec<Witness> {
+    let item = key(&arena.path(id));
+    let mut links = all_links(arena);
+    let turns = turns(arena, &links);
+    links.retain(|&link| {
+        handed_down(arena, link).is_some() || (!arena.is_under(link, &[id]) && arena.excused_links.binary_search(&link).is_err())
     });
-    (here, earlier.collect())
+    let hand_down = |&link: &u32| {
+        let places = leads_to(arena, &turns, link);
+        let at = places.iter().rposition(|place| is_in(place, &item) || is_in(&item, place))?;
+        let mut witness = witness(arena, link);
+        // In its own words, unless it takes links to get here that the other scan cannot see.
+        if at > 0 {
+            witness.target = Some(places[at].clone());
+        }
+        Some(witness)
+    };
+    links.par_iter().filter_map(hand_down).collect()
 }
 
 /// A link from elsewhere into a Safe folder means something depends on it: the folder, and
@@ -332,9 +395,8 @@ fn stop_folders_a_link_points_into(arena: &mut Arena) {
     }
     // One lookup per folder of the target's path, never a walk through a folder's children:
     // a drive with pnpm on it holds hundreds of thousands of links.
-    let pointed_at = |target: Option<String>| -> Option<u32> {
-        let target = target?;
-        let mut at = target.as_str();
+    let pointed_at = |place: &str| -> Option<u32> {
+        let mut at = place;
         loop {
             if let Some(&top) = tops.get(at) {
                 return Some(top);
@@ -345,36 +407,40 @@ fn stop_folders_a_link_points_into(arena: &mut Arena) {
 
     let mut stopped: HashMap<u32, Vec<Witness>> = HashMap::new();
     let mut excused = Vec::new();
-    for (link, target) in &arena.link_targets {
-        let Some(folder) = pointed_at(target_key(target, || folder_of(arena, *link))) else { continue };
-        // The topmost Safe folder the link itself sits in.
-        let (mut around, mut at) = (NONE, arena.nodes[*link as usize].parent);
-        while at != NONE && safe(at) {
-            (around, at) = (at, arena.nodes[at as usize].parent);
-        }
-        if around == folder {
-            continue;
-        }
-        if around != NONE {
-            let (from, to) = (&arena.nodes[around as usize], &arena.nodes[folder as usize]);
-            let build_output = |id: u32| RuleId::from_u8(arena.rules[id as usize]).is_build_output();
-            if build_output(around) && build_output(folder) && from.owner != 0 && from.owner == to.owner {
-                excused.push(*link);
-                continue;
+    let links = all_links(arena);
+    let turns = turns(arena, &links);
+    for link in links {
+        let mut folders: Vec<u32> = leads_to(arena, &turns, link).iter().filter_map(|place| pointed_at(place)).collect();
+        folders.sort_unstable();
+        folders.dedup();
+        // The topmost Safe folder the link itself sits in. What an earlier scan saw is outside
+        // this one by definition.
+        let mut around = NONE;
+        if handed_down(arena, link).is_none() {
+            let mut at = arena.nodes[link as usize].parent;
+            while at != NONE && safe(at) {
+                (around, at) = (at, arena.nodes[at as usize].parent);
             }
         }
-        let seen = stopped.entry(folder).or_default();
-        if seen.len() < WITNESSES {
-            seen.push(Witness { path: arena.path(*link).to_string_lossy().into_owned(), target: Some(target.clone()) });
+        folders.retain(|&folder| folder != around);
+        let recreated_together = |folder: u32| {
+            if around == NONE {
+                return false;
+            }
+            let (from, to) = (&arena.nodes[around as usize], &arena.nodes[folder as usize]);
+            let build_output = |id: u32| RuleId::from_u8(arena.rules[id as usize]).is_build_output();
+            build_output(around) && build_output(folder) && from.owner != 0 && from.owner == to.owner
+        };
+        let found = folders.len();
+        folders.retain(|&folder| !recreated_together(folder));
+        if found > 0 && folders.is_empty() {
+            excused.push(link);
         }
-    }
-    // What an earlier scan saw is outside this one by definition.
-    for link in &arena.outside_links {
-        let target = link.target.as_deref().unwrap_or_default();
-        let Some(folder) = pointed_at(target_key(target, || folder_of_path(&link.path))) else { continue };
-        let seen = stopped.entry(folder).or_default();
-        if seen.len() < WITNESSES {
-            seen.push(link.clone());
+        for folder in folders {
+            let seen = stopped.entry(folder).or_default();
+            if seen.len() < WITNESSES {
+                seen.push(witness(arena, link));
+            }
         }
     }
 
@@ -725,6 +791,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_tag_does_not_make_an_unclaimed_program_folder_safe() {
+        // The tag names a cache, but whose, and what else is in there, nobody can say.
+        let mut t = Tree::with_classifier(r"C:\", Classifier::new(vec![programs_root(r"C:\L")]));
+        t.list(r"C:\", vec![dir("L", 0)]).list(r"C:\L", vec![dir("Foo", 0)]);
+        t.list(r"C:\L\Foo", vec![file("CACHEDIR.TAG", 0, 43), file("licence.key", 0, 5)]);
+        t.tag(r"C:\L\Foo");
+        let i = t.finish(&[]);
+        assert_eq!(v(&i, r"C:\L\Foo"), review(RuleId::Leftover));
+        assert_eq!(v(&i, r"C:\L\Foo\licence.key"), review(RuleId::Leftover));
+    }
+
+    #[test]
     fn a_tagged_python_environment_is_not_safe() {
         let mut t = Tree::new(r"C:\", vec![]);
         t.list(r"C:\", vec![dir("code", 0)]).list(r"C:\code", vec![dir("app", 0)]);
@@ -1035,46 +1113,45 @@ mod tests {
         assert_eq!(v(&i, r"C:\L\Temp\old.tmp"), safe(RuleId::TempOld));
     }
 
-    /// Temp\tool holds only folders. In it: a clone someone works in, whose packs never change,
-    /// and one nobody has touched.
-    fn temp_clones() -> Index {
+    /// Two things in Temp, each a folder of folders: one with a file someone still writes to
+    /// next to a program folder that never changes, and one nobody has touched.
+    fn temp_things() -> Index {
         let old = |e| aged(e, NOW, 30, 30);
         let mut t = Tree::new(r"C:\", vec![ruled(r"C:\Temp", RuleId::Temp)]);
-        t.list(r"C:\", vec![old(dir("Temp", 0))]).list(r"C:\Temp", vec![old(dir("tool", 0)), old(file("loose.tmp", 0, 5))]);
-        t.list(r"C:\Temp\tool", vec![old(dir("live", 0)), old(dir("done", 0))]);
+        t.list(r"C:\", vec![old(dir("Temp", 0))]);
+        t.list(r"C:\Temp", vec![old(dir("live", 0)), old(dir("done", 0)), old(file("loose.tmp", 0, 5))]);
         for name in ["live", "done"] {
-            let at = format!(r"C:\Temp\tool\{name}");
-            t.list(&at, vec![old(dir(".git", 0)), old(file("main.rs", 0, 5))]);
-            t.list(&format!(r"{at}\.git"), vec![old(dir("objects", 0)), aged(file("HEAD", 0, 5), NOW, 30, if name == "live" { 1 } else { 30 })]);
-            t.list(&format!(r"{at}\.git\objects"), vec![old(dir("pack", 0))]);
-            t.list(&format!(r"{at}\.git\objects\pack"), vec![old(file("a.pack", 0, 900))]);
+            let at = format!(r"C:\Temp\{name}");
+            t.list(&at, vec![old(dir("bin", 0)), old(dir("data", 0))]);
+            t.list(&format!(r"{at}\bin"), vec![old(dir("x64", 0))]);
+            t.list(&format!(r"{at}\bin\x64"), vec![old(file("app.dll", 0, 900))]);
+            t.list(&format!(r"{at}\data"), vec![aged(file("state.db", 0, 5), NOW, 30, if name == "live" { 1 } else { 30 })]);
         }
         t.finish_at(&[], NOW)
     }
 
     #[test]
     fn an_old_part_of_something_in_use_is_not_an_old_temporary_file() {
-        let i = temp_clones();
-        for part in ["", r"\main.rs", r"\.git", r"\.git\objects", r"\.git\objects\pack", r"\.git\objects\pack\a.pack"] {
-            assert_eq!(v(&i, &format!(r"C:\Temp\tool\live{part}")), review(RuleId::Temp), "live{part}");
-            assert_eq!(v(&i, &format!(r"C:\Temp\tool\done{part}")), safe(RuleId::TempOld), "done{part}");
+        let i = temp_things();
+        for part in ["", r"\bin", r"\bin\x64", r"\bin\x64\app.dll", r"\data", r"\data\state.db"] {
+            assert_eq!(v(&i, &format!(r"C:\Temp\live{part}")), review(RuleId::Temp), "live{part}");
+            assert_eq!(v(&i, &format!(r"C:\Temp\done{part}")), safe(RuleId::TempOld), "done{part}");
         }
-        assert_eq!(v(&i, r"C:\Temp\tool"), review(RuleId::Temp));
         assert_eq!(v(&i, r"C:\Temp\loose.tmp"), safe(RuleId::TempOld)); // the Temp folder is not one thing
     }
 
     #[test]
     fn an_old_part_of_something_in_use_does_not_turn_safe_when_scanned_alone() {
-        let whole = temp_clones();
+        let whole = temp_things();
         for (name, expected) in [("live", review(RuleId::Temp)), ("done", safe(RuleId::TempOld))] {
-            let at = format!(r"C:\Temp\tool\{name}\.git\objects");
+            let at = format!(r"C:\Temp\{name}\bin");
             let above = whole.inherited(find(&whole, &at)).unwrap();
             let mut alone = Tree::inheriting(&at, Classifier::new(vec![]), above);
-            alone.list(&at, vec![aged(dir("pack", 0), NOW, 30, 30)]);
-            alone.list(&format!(r"{at}\pack"), vec![aged(file("a.pack", 0, 900), NOW, 30, 30)]);
+            alone.list(&at, vec![aged(dir("x64", 0), NOW, 30, 30)]);
+            alone.list(&format!(r"{at}\x64"), vec![aged(file("app.dll", 0, 900), NOW, 30, 30)]);
             let i = alone.finish_at(&[], NOW);
             assert_eq!(v(&i, &at), expected);
-            assert_eq!(v(&i, &format!(r"{at}\pack\a.pack")), expected);
+            assert_eq!(v(&i, &format!(r"{at}\x64\app.dll")), expected);
         }
     }
 
@@ -1179,6 +1256,48 @@ mod tests {
         assert_eq!(i.witnesses(find(&i, r"C:\code\app\node_modules\x\index.js")), seen);
         assert_eq!(v(&i, r"C:\other\j"), review(RuleId::Link));
         assert_eq!(v(&i, r"C:\code\app"), review(RuleId::Default));
+    }
+
+    /// The project of `with_project`. `C:\w` is a short name for `C:\code`, `C:\v` one for
+    /// `C:\w`, and `C:\loop` leads nowhere but to itself.
+    fn with_aliases() -> Tree {
+        let mut t = Tree::new(r"C:\", vec![]);
+        let aliases = [link("w", r"C:\code"), link("v", r"\w"), link("loop", r"C:\loop\on")];
+        t.list(r"C:\", [dir("code", 0), dir("other", 0)].into_iter().chain(aliases).collect());
+        t.list(r"C:\code", vec![dir("app", 0)]);
+        project(&mut t, r"C:\code\app");
+        t
+    }
+
+    #[test]
+    fn a_link_that_goes_through_another_link_still_counts() {
+        for target in [r"C:\w\app\node_modules\x", r"C:\V\app\node_modules"] {
+            let mut t = with_aliases();
+            t.list(r"C:\other", vec![link("j", target)]);
+            let i = t.finish(&[]);
+            let node_modules = find(&i, r"C:\code\app\node_modules");
+            assert_eq!(v(&i, r"C:\code\app\node_modules"), review(RuleId::LinkedInto), "{target}");
+            assert_eq!(i.links_into(node_modules, 5), (vec![witness(r"C:\other\j", target)], 1));
+
+            // Scanned alone, the folder and the project around it still know.
+            let above = i.inherited(node_modules).unwrap();
+            let root = r"C:\code\app\node_modules";
+            let inner = Tree::inheriting(root, Classifier::new(vec![]), above).finish(&[]);
+            assert_eq!(inner.links_into(inner.root(), 5).0.iter().filter(|l| l.path == r"C:\other\j").count(), 1);
+            let mut alone = Tree::inheriting(r"C:\code\app", Classifier::new(vec![]), i.inherited(find(&i, r"C:\code\app")).unwrap());
+            project(&mut alone, r"C:\code\app");
+            assert_eq!(v(&alone.finish(&[]), r"C:\code\app\node_modules"), review(RuleId::LinkedInto), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_link_inside_a_folder_scanned_alone_may_go_out_and_back_in() {
+        let whole = with_aliases().finish(&[]);
+        let mut alone = Tree::inheriting(r"C:\code\app", Classifier::new(vec![]), whole.inherited(find(&whole, r"C:\code\app")).unwrap());
+        let k = link("k", r"C:\w\app\node_modules\x");
+        alone.list(r"C:\code\app", vec![file("package.json", 0, 1), file("pnpm-lock.yaml", 0, 1), dir("node_modules", 0), k]);
+        alone.list(r"C:\code\app\node_modules", vec![dir("x", 0)]);
+        assert_eq!(v(&alone.finish(&[]), r"C:\code\app\node_modules"), review(RuleId::LinkedInto));
     }
 
     #[test]

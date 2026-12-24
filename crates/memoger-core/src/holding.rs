@@ -245,6 +245,32 @@ impl Holding {
         Ok((held, settled))
     }
 
+    /// What is in the holding area without a record that says so, because the journal was damaged
+    /// or deleted: Memoger cannot put these back, and must not pass over them.
+    pub fn strays(&self) -> Result<Vec<PathBuf>, HoldError> {
+        let mut strays = Vec::new();
+        if !self.is_there()? || !is_there(&self.items()) {
+            return Ok(strays);
+        }
+        let records = self.read()?;
+        for entry in fs::read_dir(self.items())? {
+            let entry = entry?;
+            let id = entry.file_name().to_str().and_then(|name| name.parse::<u64>().ok());
+            if id.and_then(|id| records.get(&id)).is_some_and(|record| record.state != State::Done) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                for inside in fs::read_dir(entry.path())? {
+                    strays.push(inside?.path());
+                }
+            } else {
+                strays.push(entry.path());
+            }
+        }
+        strays.sort();
+        Ok(strays)
+    }
+
     /// Records the item, then renames it to `items\<id>\<its own name>`.
     pub fn hold(&self, item: NewItem<'_>, now_ms: i64) -> Result<HeldItem, HoldError> {
         let name = item.from.file_name().ok_or(HoldError::Gone)?;

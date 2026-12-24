@@ -47,6 +47,11 @@ function VerdictBlock({ explanation, onError }: { explanation: Explanation; onEr
           </ul>
         </div>
       )}
+      {verdict === "safe" && (
+        <p className="quiet">
+          Not checked: links on other drives, and sync apps that do not tell Windows which folders they sync.
+        </p>
+      )}
       {comesBack && (
         <div>
           <h3 className="label">How it comes back</h3>

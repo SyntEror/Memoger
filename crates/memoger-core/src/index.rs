@@ -274,8 +274,8 @@ pub(crate) struct Arena {
     pub(crate) root_rule: Option<RuleId>,
     /// The scan starts inside something in a Temp folder that an earlier scan found in use.
     pub(crate) root_in_use: bool,
-    /// `link_targets` the other way round. Filled in by `verdict::links_into`.
-    pub(crate) links_by_target: std::sync::OnceLock<Vec<(String, u32)>>,
+    /// Every place a link leads to, with the link. Filled in by `verdict::links_into`.
+    pub(crate) links_by_place: std::sync::OnceLock<Vec<(String, u32)>>,
     /// What cost a folder its Safe verdict, by that folder.
     pub(crate) witnesses: HashMap<u32, Vec<Witness>>,
     pub(crate) shared: Shared,
@@ -317,7 +317,7 @@ impl Arena {
         }
     }
 
-    fn link_target(&self, id: u32) -> Option<&str> {
+    pub(crate) fn link_target(&self, id: u32) -> Option<&str> {
         let at = self.link_targets.binary_search_by_key(&id, |(link, _)| *link).ok()?;
         Some(&self.link_targets[at].1)
     }
@@ -443,7 +443,7 @@ impl IndexBuilder {
                 rules: Vec::new(),
                 root_rule: None,
                 root_in_use: false,
-                links_by_target: Default::default(),
+                links_by_place: Default::default(),
                 witnesses: HashMap::new(),
                 shared: Shared::default(),
             },
@@ -963,16 +963,7 @@ impl Index {
     /// The links outside this item that point at it or into it: at most `limit` of them, and
     /// how many there are in all. Includes the ones an earlier scan handed down.
     pub fn links_into(&self, id: NodeId, limit: usize) -> (Vec<Witness>, usize) {
-        let (here, earlier) = crate::verdict::links_into(&self.arena, id.0);
-        let all = here.len() + earlier.len();
-        let listed = here.iter().map(|&link| self.witness(link)).chain(earlier.into_iter().cloned());
-        (listed.take(limit).collect(), all)
-    }
-
-    /// A link of this scan, as something to show.
-    fn witness(&self, link: u32) -> Witness {
-        let path = self.arena.path(link).to_string_lossy().into_owned();
-        Witness { path, target: self.arena.link_target(link).map(str::to_owned) }
+        crate::verdict::links_into(&self.arena, id.0, limit)
     }
 
     /// What cost the folder around this item its Safe verdict. At most five.
@@ -996,9 +987,6 @@ impl Index {
     pub fn inherited(&self, id: NodeId) -> Option<Inherited> {
         let node = self.arena.nodes.get(id.0 as usize)?;
         let ctx = self.arena.dirs.get(node.dir as usize)?.ctx;
-        let (here, earlier) = crate::verdict::links_into(&self.arena, id.0);
-        let counted = here.iter().filter(|link| self.arena.excused_links.binary_search(link).is_err());
-        let links = counted.map(|&link| self.witness(link)).chain(earlier.into_iter().cloned()).collect();
         Some(Inherited {
             category: ctx.category,
             owner: ctx.owner.checked_sub(1).map(|i| self.arena.owners[i as usize].clone()),
@@ -1013,7 +1001,7 @@ impl Index {
             claimed_by: self.arena.claims.get(&ctx.owner).cloned(),
             created_ms: node.created as i64 * 1000,
             modified_ms: node.modified as i64 * 1000,
-            links,
+            links: crate::verdict::links_to_hand_down(&self.arena, id.0),
         })
     }
 

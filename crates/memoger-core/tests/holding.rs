@@ -54,6 +54,34 @@ fn items_is_empty(h: &Holding) -> bool {
     read_dir_raw(&h.folder().join("items")).unwrap().is_empty()
 }
 
+/// Files in the holding area that its journal no longer explains are named, never passed over.
+#[test]
+fn what_the_journal_has_lost_track_of_is_named() {
+    let b = bench();
+    for name in ["a", "b", "c"] {
+        write(&b.work.join(name).join("f.txt"), 10);
+        b.h.hold(new(&b.work.join(name)), 1).unwrap();
+    }
+    assert_eq!(b.h.strays().unwrap(), Vec::<PathBuf>::new());
+
+    // One line damaged: that item is a stray, the others are still held.
+    let text = std::fs::read_to_string(b.h.journal_path()).unwrap();
+    std::fs::write(b.h.journal_path(), text.replacen("intent", "int\u{1}nt", 1)).unwrap();
+    assert_eq!(held_ids(&b.h), [2, 3]);
+    assert_eq!(b.h.strays().unwrap(), [b.h.item_path(1).join("a")]);
+
+    // No journal at all: every one of them, and the files are untouched.
+    std::fs::remove_file(b.h.journal_path()).unwrap();
+    assert_eq!(held_ids(&b.h), Vec::<u64>::new());
+    assert_eq!(b.h.strays().unwrap(), [("a", 1), ("b", 2), ("c", 3)].map(|(name, id)| b.h.item_path(id).join(name)));
+    assert!(b.h.item_path(1).join("a").join("f.txt").exists());
+}
+
+#[test]
+fn nothing_is_a_stray_when_there_is_no_holding_area() {
+    assert_eq!(bench().h.strays().unwrap(), Vec::<PathBuf>::new());
+}
+
 fn append(h: &Holding, text: &str) {
     let mut journal = std::fs::OpenOptions::new().append(true).open(h.journal_path()).unwrap();
     journal.write_all(text.as_bytes()).unwrap();

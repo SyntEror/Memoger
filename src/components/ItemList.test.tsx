@@ -503,6 +503,18 @@ it("explains the verdict with the reason, the proof and the way back", async () 
   screen.getByText(/brings it back/);
 });
 
+it("says what a Safe verdict did not check, and only there", async () => {
+  serve(1, folders);
+  detail({ kind: "dir", verdict: "safe" }, { verdict: "safe" });
+  const { unmount } = render(<App />);
+  await screen.findByText(/^Not checked: links on other drives/);
+  unmount();
+  detail({ kind: "dir", verdict: "review" }, { verdict: "review", reason: "Your own files." });
+  render(<App />);
+  await screen.findByText("Your own files.");
+  expect(screen.queryByText(/^Not checked/)).toBeNull();
+});
+
 it("says where the owner comes from", async () => {
   serve(1, folders);
   detail({ owner: { name: "app", kind: "project", confirmed: true } }, { ownerEvidence: "C:\\code\\app holds package.json." });
