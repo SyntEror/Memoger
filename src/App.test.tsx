@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as api from "./api";
@@ -9,6 +9,23 @@ vi.mock("./api");
 const mocked = vi.mocked(api);
 
 const driveC: Drive = { letter: "C", label: "Local Disk", total: 2000, free: 1000 };
+
+// jsdom has no modal dialogs yet. These stand in for the two calls the About dialog makes.
+HTMLDialogElement.prototype.showModal = function () {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close = function () {
+  this.open = false;
+  this.dispatchEvent(new Event("close"));
+};
+
+/** Opens one of the top menus and returns it. */
+async function openMenu(name: string) {
+  const top = screen.getByRole("menuitem", { name });
+  await userEvent.hover(top); // with another menu open, the pointer alone moves it along
+  if (top.getAttribute("aria-expanded") !== "true") await userEvent.click(top);
+  return screen.getByRole("menu", { name });
+}
 
 function totals(part: Partial<Totals> = {}): Totals {
   return { files: 0, dirs: 0, diskBytes: 0, categoryBytes: new Array(12).fill(0), topLevel: [], ...part };
@@ -44,6 +61,8 @@ beforeEach(() => {
   mocked.getSummary.mockRejectedValue({ kind: "noScan" });
   mocked.queryRows.mockResolvedValue({ total: 0, rows: [] });
   mocked.cancelScan.mockResolvedValue(undefined);
+  mocked.isWindowMaximized.mockResolvedValue(false);
+  mocked.appVersion.mockResolvedValue("0.1.0");
 });
 
 afterEach(() => {
@@ -122,4 +141,84 @@ it("shows an error inline, not in a dialog", async () => {
   expect(alert.textContent).toMatch(/already running/i);
   expect(screen.queryByRole("dialog")).toBeNull();
   screen.getByRole("button", { name: "Scan C:" }); // the screen is usable again
+});
+
+it("draws its own title bar, which the window can be dragged by", async () => {
+  render(<App />);
+  const bar = screen.getByRole("menubar").closest("header") as HTMLElement;
+  // Tauri moves the window when this attribute is pressed, and maximizes it on a double click.
+  expect(bar.getAttribute("data-tauri-drag-region")).toBe("deep");
+  within(bar).getByText("Memoger");
+  within(bar).getByRole("menubar");
+  await screen.findByRole("button", { name: "Scan C:" });
+});
+
+it("minimizes, maximizes and closes the window from its own buttons", async () => {
+  render(<App />);
+  await userEvent.click(screen.getByRole("button", { name: "Minimize" }));
+  expect(mocked.minimizeWindow).toHaveBeenCalled();
+  await userEvent.click(await screen.findByRole("button", { name: "Maximize" }));
+  expect(mocked.toggleMaximizeWindow).toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(mocked.closeWindow).toHaveBeenCalled();
+});
+
+it("offers Restore while the window is maximized, and looks again when it changes size", async () => {
+  mocked.isWindowMaximized.mockResolvedValue(true);
+  render(<App />);
+  await screen.findByRole("button", { name: "Restore" });
+  mocked.isWindowMaximized.mockResolvedValue(false);
+  fireEvent(window, new Event("resize"));
+  await screen.findByRole("button", { name: "Maximize" });
+});
+
+it("scans a drive from the File menu, and cancels from it while scanning", async () => {
+  mocked.startScan.mockReturnValue(new Promise(() => {}));
+  render(<App />);
+  await screen.findByRole("button", { name: "Scan C:" });
+  let file = await openMenu("File");
+  expect(within(file).getByRole("menuitem", { name: "Cancel scan" }).getAttribute("aria-disabled")).toBe("true");
+  await userEvent.click(within(file).getByRole("menuitem", { name: "Scan C:" }));
+  expect(mocked.startScan).toHaveBeenCalledWith({ kind: "drive", letter: "C" }, expect.any(Function));
+
+  file = await openMenu("File");
+  expect(within(file).getByRole("menuitem", { name: "Scan C:" }).getAttribute("aria-disabled")).toBe("true");
+  await userEvent.click(within(file).getByRole("menuitem", { name: "Cancel scan" }));
+  expect(mocked.cancelScan).toHaveBeenCalled();
+});
+
+it("greys the menu entries that need a scan until there is one", async () => {
+  render(<App />);
+  await screen.findByRole("button", { name: "Scan C:" });
+  const file = await openMenu("File");
+  for (const name of ["Scan only the selected folder", "Open in File Explorer"]) {
+    expect(within(file).getByRole("menuitem", { name }).getAttribute("aria-disabled")).toBe("true");
+  }
+  const view = await openMenu("View");
+  expect(within(view).getByRole("menuitemradio", { name: "Folders" }).getAttribute("aria-disabled")).toBe("true");
+  expect(within(view).getByRole("menuitem", { name: "Up one level" }).getAttribute("aria-disabled")).toBe("true");
+  const sort = await openMenu("Sort");
+  expect(within(sort).getByRole("menuitemradio", { name: "Name" }).getAttribute("aria-disabled")).toBe("true");
+});
+
+it("closes the window from File, Exit", async () => {
+  render(<App />);
+  await userEvent.click(within(await openMenu("File")).getByRole("menuitem", { name: "Exit" }));
+  expect(mocked.closeWindow).toHaveBeenCalled();
+});
+
+it("says what Memoger is and which version in its own About dialog", async () => {
+  render(<App />);
+  await userEvent.click(within(await openMenu("Help")).getByRole("menuitem", { name: "About Memoger" }));
+  const about = await screen.findByRole("dialog", { name: "About Memoger" });
+  await within(about).findByText("Version 0.1.0");
+  within(about).getByText(/changes and removes nothing/);
+  await userEvent.click(within(about).getByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("keeps the web view's own right-click menu off the title bar", () => {
+  render(<App />);
+  const bar = screen.getByRole("menubar").closest("header") as HTMLElement;
+  expect(fireEvent.contextMenu(bar)).toBe(false); // false: the default was prevented
 });

@@ -1,8 +1,14 @@
+import { useRef, useState } from "react";
+import * as api from "./api";
 import { CategoryTiles } from "./components/CategoryTiles";
 import { DetailPanel } from "./components/DetailPanel";
-import { ItemList } from "./components/ItemList";
+import { ItemList, type ListHandle } from "./components/ItemList";
+import { SORT_LABEL, VIEW_LABEL, type View } from "./components/ListControls";
+import type { MenuDef } from "./components/MenuBar";
+import { AboutDialog, TitleBar } from "./components/TitleBar";
 import { TopStrip } from "./components/TopStrip";
 import { formatBytes } from "./format";
+import type { Sort } from "./types";
 import { useMemoger } from "./useMemoger";
 
 /** The scan root's folders, filling in while the scan runs. */
@@ -25,57 +31,139 @@ function LiveFolders({ folders }: { folders: [name: string, bytes: number][] }) 
 export default function App() {
   const m = useMemoger();
   const { picture, summary, scanning } = m;
+  const list = useRef<ListHandle>(null);
+  const [about, setAbout] = useState(false);
+
+  /**
+   * The top menu. Every entry is something the screen can already do. It is put together
+   * when the bar asks, because the list keeps its own view and place: what it says is read
+   * here, at the moment a menu opens or a shortcut is pressed.
+   */
+  const menus = (): MenuDef[] => {
+    const shown = list.current; // null before a scan and while one runs
+    const selected = shown && m.selected;
+    const sorts = (Object.keys(SORT_LABEL) as Sort[]).filter((sort) => sort !== "accessed" || summary?.lastAccessRecorded);
+    return [
+      {
+        label: "File",
+        entries: [
+          ...m.drives.map((drive) => ({
+            label: `Scan ${drive.letter}:`,
+            disabled: scanning,
+            onSelect: () => void m.startScan({ kind: "drive", letter: drive.letter }),
+          })),
+          { separator: true },
+          {
+            label: "Scan only the selected folder",
+            disabled: !selected || shown.selectedKind !== "dir",
+            onSelect: () => selected && void m.startScan({ kind: "folder", item: selected }),
+          },
+          { label: "Cancel scan", disabled: !scanning, onSelect: m.cancelScan },
+          { separator: true },
+          {
+            label: "Open in File Explorer",
+            shortcut: "Ctrl+E",
+            disabled: !selected,
+            onSelect: () => selected && void api.openInExplorer(selected).catch(m.report),
+          },
+          { separator: true },
+          { label: "Exit", shortcut: "Alt+F4", onSelect: () => void api.closeWindow() },
+        ],
+      },
+      {
+        label: "View",
+        entries: [
+          ...(Object.keys(VIEW_LABEL) as View[]).map((view, i) => ({
+            label: VIEW_LABEL[view],
+            shortcut: `Ctrl+${i + 1}`,
+            checked: shown?.view === view,
+            disabled: !shown,
+            onSelect: () => shown?.changeView(view),
+          })),
+          { separator: true },
+          { label: "Up one level", shortcut: "Alt+Up", disabled: !shown?.canGoUp, onSelect: () => shown?.goUp() },
+        ],
+      },
+      {
+        label: "Sort",
+        entries: [
+          { heading: "Sort by" },
+          ...sorts.map((sort) => ({
+            label: SORT_LABEL[sort],
+            checked: m.query.sort === sort,
+            disabled: !shown,
+            onSelect: () => shown?.changeSort(sort, m.query.descending),
+          })),
+          { separator: true },
+          { heading: "Order" },
+          ...[true, false].map((descending) => ({
+            label: descending ? "Descending" : "Ascending",
+            checked: m.query.descending === descending,
+            disabled: !shown,
+            onSelect: () => shown?.changeSort(m.query.sort, descending),
+          })),
+        ],
+      },
+      { label: "Help", entries: [{ label: "About Memoger", onSelect: () => setAbout(true) }] },
+    ];
+  };
+
   return (
-    <main className="app">
-      <TopStrip
-        drives={m.drives}
-        picture={picture}
-        progress={m.progress}
-        scanning={scanning}
-        reconciliation={summary?.reconciliation ?? null}
-        unreadable={summary?.unreadable ?? []}
-        error={m.error}
-        onScan={m.startScan}
-        onCancel={m.cancelScan}
-        onDismissError={m.dismissError}
-      />
-      {picture && (
-        <CategoryTiles
-          bytes={picture.categoryBytes}
-          whole={picture.whole}
-          active={m.query.filter.category ?? null}
-          disabled={scanning}
-          onPick={(category) => m.setQuery({ ...m.query, filter: { ...m.query.filter, category }, offset: 0 })}
+    <div className="window">
+      <TitleBar menus={menus} />
+      <main className="app">
+        <TopStrip
+          drives={m.drives}
+          picture={picture}
+          progress={m.progress}
+          scanning={scanning}
+          reconciliation={summary?.reconciliation ?? null}
+          unreadable={summary?.unreadable ?? []}
+          error={m.error}
+          onScan={m.startScan}
+          onCancel={m.cancelScan}
+          onDismissError={m.dismissError}
         />
-      )}
-      {scanning ? (
-        <section className="list" aria-label="Largest folders so far">
-          <LiveFolders folders={m.progress?.totals.topLevel ?? []} />
-        </section>
-      ) : (
-        summary && (
-          <div className="main">
-            {/* A new scan starts the list afresh: its rows, its place and its selection. */}
-            <ItemList
-              key={summary.scan}
-              scan={summary.scan}
-              rootNode={summary.rootNode}
-              rootLabel={summary.root}
-              lastAccessRecorded={summary.lastAccessRecorded}
-              query={m.query}
-              setQuery={m.setQuery}
-              onSelect={m.select}
-              onError={m.report}
-            />
-            <DetailPanel
-              selected={m.selected}
-              lastAccessRecorded={summary.lastAccessRecorded}
-              onScanFolder={(item) => m.startScan({ kind: "folder", item })}
-              onError={m.report}
-            />
-          </div>
-        )
-      )}
-    </main>
+        {picture && (
+          <CategoryTiles
+            bytes={picture.categoryBytes}
+            whole={picture.whole}
+            active={m.query.filter.category ?? null}
+            disabled={scanning}
+            onPick={(category) => m.setQuery({ ...m.query, filter: { ...m.query.filter, category }, offset: 0 })}
+          />
+        )}
+        {scanning ? (
+          <section className="list" aria-label="Largest folders so far">
+            <LiveFolders folders={m.progress?.totals.topLevel ?? []} />
+          </section>
+        ) : (
+          summary && (
+            <div className="main">
+              {/* A new scan starts the list afresh: its rows, its place and its selection. */}
+              <ItemList
+                key={summary.scan}
+                scan={summary.scan}
+                rootNode={summary.rootNode}
+                rootLabel={summary.root}
+                lastAccessRecorded={summary.lastAccessRecorded}
+                query={m.query}
+                setQuery={m.setQuery}
+                onSelect={m.select}
+                onError={m.report}
+                handle={list}
+              />
+              <DetailPanel
+                selected={m.selected}
+                lastAccessRecorded={summary.lastAccessRecorded}
+                onScanFolder={(item) => m.startScan({ kind: "folder", item })}
+                onError={m.report}
+              />
+            </div>
+          )
+        )}
+      </main>
+      {about && <AboutDialog onClose={() => setAbout(false)} />}
+    </div>
   );
 }

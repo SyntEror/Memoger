@@ -17,7 +17,7 @@ export const GROUP_LABEL: Record<GroupBy, string> = {
   ageBand: "Age",
 };
 
-const SORT_LABEL: Record<Sort, string> = {
+export const SORT_LABEL: Record<Sort, string> = {
   size: "Size",
   modified: "Date modified",
   created: "Date created",

@@ -1,11 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may call the core APIs and Memoger's own commands, nothing else",
+  "description": "The main window may call the core APIs, Memoger's own commands, and the four window calls its own title bar makes (drag, minimize, maximize or restore, close). Nothing else",
   "windows": [
     "main"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close"
   ]
 }

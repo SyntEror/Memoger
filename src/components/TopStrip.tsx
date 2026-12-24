@@ -229,7 +229,6 @@ export function TopStrip(props: Props) {
   return (
     <header className="top">
       <div className="top-row">
-        <span className="wordmark">Memoger</span>
         {picture ? (
           <Headline picture={picture} progress={progress} scanning={scanning} />
         ) : (

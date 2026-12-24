@@ -8,7 +8,19 @@ fn conf() -> serde_json::Value {
 fn webview_can_call_only_core_and_memoger_commands() {
     let cap: serde_json::Value =
         serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
-    assert_eq!(cap["permissions"], serde_json::json!(["core:default"]));
+    // Beyond the defaults, only what the window's own bar does: be dragged, minimize,
+    // maximize or restore, and close. Nothing that moves, resizes, hides or opens windows.
+    assert_eq!(
+        cap["permissions"],
+        serde_json::json!([
+            "core:default",
+            "core:window:allow-start-dragging",
+            "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-close"
+        ])
+    );
+    assert_eq!(cap["windows"], serde_json::json!(["main"]));
 }
 
 #[test]

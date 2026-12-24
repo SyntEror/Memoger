@@ -72,7 +72,18 @@ beforeEach(() => {
   }));
   mocked.openInExplorer.mockResolvedValue(undefined);
   mocked.startScan.mockReturnValue(new Promise(() => {}));
+  mocked.isWindowMaximized.mockResolvedValue(false);
 });
+
+/** Opens one of the top menus and returns it. */
+async function openMenu(name: string) {
+  const top = screen.getByRole("menuitem", { name });
+  await userEvent.hover(top); // with another menu open, the pointer alone moves it along
+  if (top.getAttribute("aria-expanded") !== "true") await userEvent.click(top);
+  return screen.getByRole("menu", { name });
+}
+const checked = (menu: HTMLElement, name: string) =>
+  within(menu).getByRole("menuitemradio", { name }).getAttribute("aria-checked");
 
 afterEach(() => {
   cleanup();
@@ -284,4 +295,103 @@ it("does not say nothing claims a folder that simply has no single owner", async
   await screen.findByText("C:\\item-1"); // a folder with no owner of its own
   screen.getByText(/No single owner/);
   expect(screen.queryByText(/Nothing on this PC claims it/)).toBeNull();
+});
+
+it("switches the view from the View menu, which marks the one on screen", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  let view = await openMenu("View");
+  expect(checked(view, "Folders")).toBe("true");
+  await userEvent.click(within(view).getByRole("menuitemradio", { name: "All files" }));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "files" }));
+  expect(screen.getByRole("button", { name: "All files" }).getAttribute("aria-pressed")).toBe("true");
+  view = await openMenu("View");
+  expect(checked(view, "All files")).toBe("true");
+  expect(checked(view, "Folders")).toBe("false");
+});
+
+it("switches the view with Ctrl and a number", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  await userEvent.keyboard("{Control>}3{/Control}");
+  await waitFor(() => expect(lastQuery()).toMatchObject({ scope: { kind: "files" }, sort: "size", descending: true }));
+  expect(screen.getByRole("button", { name: "Biggest files" }).getAttribute("aria-pressed")).toBe("true");
+  await userEvent.keyboard("{Control>}1{/Control}");
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "children", parent: 0 }));
+});
+
+it("goes up one level from the View menu or with Alt and Up, when there is a level above", async () => {
+  serve(3, folders);
+  render(<App />);
+  let view = await openMenu("View");
+  await screen.findByText("alpha");
+  expect(within(view).getByRole("menuitem", { name: "Up one level" }).getAttribute("aria-disabled")).toBe("true");
+  await userEvent.keyboard("{Escape}{Escape}");
+
+  await userEvent.dblClick(screen.getByText("beta"));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "children", parent: 2 }));
+  view = await openMenu("View");
+  await userEvent.click(within(view).getByRole("menuitem", { name: "Up one level" }));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "children", parent: 0 }));
+
+  await userEvent.dblClick(screen.getByText("gamma"));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "children", parent: 3 }));
+  await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "children", parent: 0 }));
+});
+
+it("sorts from the Sort menu, which marks what the list is sorted by", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  let sort = await openMenu("Sort");
+  expect(checked(sort, "Size")).toBe("true");
+  expect(checked(sort, "Descending")).toBe("true");
+  await userEvent.click(within(sort).getByRole("menuitemradio", { name: "Name" }));
+  await waitFor(() => expect(lastQuery()).toMatchObject({ sort: "name", descending: true }));
+  sort = await openMenu("Sort");
+  await userEvent.click(within(sort).getByRole("menuitemradio", { name: "Ascending" }));
+  await waitFor(() => expect(lastQuery()).toMatchObject({ sort: "name", descending: false }));
+  sort = await openMenu("Sort");
+  expect(checked(sort, "Name")).toBe("true");
+  expect(checked(sort, "Ascending")).toBe("true");
+  expect(checked(sort, "Size")).toBe("false");
+});
+
+it("leaves Last opened out of the Sort menu when Windows does not record it", async () => {
+  mocked.getSummary.mockResolvedValue(summary({ lastAccessRecorded: false }));
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  const sort = await openMenu("Sort");
+  within(sort).getByRole("menuitemradio", { name: "Date created" });
+  expect(within(sort).queryByRole("menuitemradio", { name: "Last opened" })).toBeNull();
+});
+
+it("opens the selected row in File Explorer from the File menu or with Ctrl and E", async () => {
+  serve(3, folders);
+  render(<App />);
+  await userEvent.click(await screen.findByText("beta"));
+  await userEvent.click(within(await openMenu("File")).getByRole("menuitem", { name: "Open in File Explorer" }));
+  expect(mocked.openInExplorer).toHaveBeenLastCalledWith({ scan: 1, node: 2 });
+  await userEvent.click(screen.getByText("gamma"));
+  await userEvent.keyboard("{Control>}e{/Control}");
+  expect(mocked.openInExplorer).toHaveBeenLastCalledWith({ scan: 1, node: 3 });
+});
+
+it("scans only the selected folder from the File menu, and not a file", async () => {
+  serve(2, (i) => (i === 0 ? item(1, { kind: "dir", name: "alpha" }) : item(2, { name: "notes.txt" })));
+  render(<App />);
+  await userEvent.click(await screen.findByText("notes.txt"));
+  let file = await openMenu("File");
+  const entry = () => within(file).getByRole("menuitem", { name: "Scan only the selected folder" });
+  expect(entry().getAttribute("aria-disabled")).toBe("true");
+  await userEvent.keyboard("{Escape}{Escape}");
+
+  await userEvent.click(screen.getByText("alpha"));
+  file = await openMenu("File");
+  await userEvent.click(entry());
+  expect(mocked.startScan).toHaveBeenCalledWith({ kind: "folder", item: { scan: 1, node: 1 } }, expect.any(Function));
 });

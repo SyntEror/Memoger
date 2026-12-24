@@ -48,6 +48,11 @@
   --alert: #b3261e;
   --alert-wash: #fdecea;
   --led: #e88a00;
+  /* What floats over the frame: menus and the About dialog, and the dimming behind a dialog. */
+  --shadow: 0 8px 24px rgba(20, 23, 26, 0.16);
+  --scrim: rgba(20, 23, 26, 0.4);
+  /* The close button under the pointer. Windows' own red, so it reads as the close button. */
+  --close: #c42b1c;
 
   /* The twelve categories, and the text colour that reads on each. Checked with the
      dataviz palette validator: neighbours in the bar stay apart for colour-blind readers.
@@ -81,6 +86,8 @@
     --alert: #ff8a80;
     --alert-wash: #3a1f1d;
     --led: #ffb020;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    --scrim: rgba(0, 0, 0, 0.55);
 
     --cat-system: #939da9; --on-system: #0b0b0b;
     --cat-recycleBin: #6b7480; --on-recycleBin: #ffffff;

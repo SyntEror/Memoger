@@ -1,7 +1,7 @@
-import { type KeyboardEvent, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { type KeyboardEvent, type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import * as api from "../api";
 import { formatBytes, formatCount, formatDate } from "../format";
-import { CATEGORY_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type Query, type Row, type Scope, type Sort } from "../types";
+import { CATEGORY_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type NodeKind, type Query, type Row, type Scope, type Sort } from "../types";
 import { GROUP_LABEL, ListControls, VIEW_LABEL, type View } from "./ListControls";
 import { VirtualList } from "./VirtualList";
 
@@ -71,6 +71,17 @@ function Icon({ kind }: { kind: "dir" | "file" | "link" | "group" }) {
   );
 }
 
+/** What the top menu reads and does here. The list keeps its own view and its place in it. */
+export interface ListHandle {
+  view: View;
+  canGoUp: boolean;
+  /** What the selected row is. Null for a group, and when no row is selected. */
+  selectedKind: NodeKind | null;
+  changeView: (view: View) => void;
+  changeSort: (sort: Sort, descending: boolean) => void;
+  goUp: () => void;
+}
+
 interface Props {
   scan: number;
   rootNode: number;
@@ -80,10 +91,11 @@ interface Props {
   setQuery: (query: Query) => void;
   onSelect: (item: ItemRef | null) => void;
   onError: (error: unknown) => void;
+  handle?: Ref<ListHandle>;
 }
 
 /** The ranked list: its controls, the way down into folders and groups, and the rows. */
-export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query, setQuery, onSelect, onError }: Props) {
+export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query, setQuery, onSelect, onError, handle }: Props) {
   const [view, setView] = useState<View>("folders");
   const [groupBy, setGroupBy] = useState<GroupBy>("category");
   const [levels, setLevels] = useState<Level[]>([{ scope: query.scope, label: rootLabel, index: 0 }]);
@@ -225,6 +237,15 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
     setActive(0);
     setQuery({ ...query, sort, descending, offset: 0 });
   };
+
+  useImperativeHandle(handle, () => ({
+    view,
+    canGoUp: levels.length > 1,
+    selectedKind: activeRow?.row === "item" ? activeRow.kind : null,
+    changeView,
+    changeSort,
+    goUp: () => backTo(levels.length - 2),
+  }));
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const last = count - 1;
