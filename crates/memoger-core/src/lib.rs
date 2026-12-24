@@ -2,6 +2,7 @@
 
 pub mod winfs;
 pub mod category;
+pub mod rules;
 pub mod zone;
 pub mod detect;
 #[cfg(any(test, feature = "fixtures"))]
