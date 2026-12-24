@@ -36,6 +36,11 @@ export function formatCount(n: number): string {
   return n.toLocaleString("en-US");
 }
 
+/** "1 item", "2 items". */
+export function countOf(n: number, noun: string): string {
+  return `${formatCount(n)} ${n === 1 ? noun : `${noun}s`}`;
+}
+
 /** "12%", "<1%" for anything below one percent, "0%" for nothing. */
 export function share(part: number, whole: number): string {
   if (part <= 0 || whole <= 0) return "0%";

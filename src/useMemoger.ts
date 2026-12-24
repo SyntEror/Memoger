@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "./api";
-import type { AppError, Drive, ItemRef, Query, ScanProgress, ScanRoot, Summary } from "./types";
+import type { AppError, Drive, HeldRef, ItemRef, Query, RemovalResult, ScanProgress, ScanRoot, Summary } from "./types";
 
 const PAGE = 200;
 
@@ -94,6 +94,10 @@ export function useMemoger() {
   const [selected, select] = useState<ItemRef | null>(null);
   /** The removal list: items of the loaded scan. */
   const [basket, setBasket] = useState<number[]>([]);
+  /** What the whole removal list gives back together. Null while it is being worked out. */
+  const [basketFrees, setBasketFrees] = useState<number | null>(null);
+  /** What the last removal moved and nobody has put back since. */
+  const [lastMoved, setLastMoved] = useState<HeldRef[]>([]);
 
   /** Loads the current scan and puts the list back at its top. */
   const reload = useCallback(async () => {
@@ -126,6 +130,47 @@ export function useMemoger() {
     // The Rust side keeps its scan when only the window reloads.
     reload().catch(report);
   }, [reload, report]);
+
+  const scan = summary?.scan;
+  useEffect(() => {
+    setBasketFrees(null);
+    if (scan === undefined || !basket.length) return;
+    let current = true;
+    api.reviewRemoval(scan, basket).then(
+      (review) => current && setBasketFrees(review.frees),
+      (error) => current && report(error),
+    );
+    return () => {
+      current = false;
+    };
+  }, [scan, basket, report]);
+
+  /** Something was moved or put back: the same scan and the same place in the list, read again. */
+  const refresh = useCallback(async () => {
+    try {
+      setSummary(await api.getSummary());
+      setQuery((query) => ({ ...query }));
+    } catch (error) {
+      report(error);
+    }
+  }, [report]);
+
+  /** After a removal. What was only in the way stays on the list, to be tried again. */
+  const moved = useCallback(
+    (results: RemovalResult[]) => {
+      setLastMoved(results.flatMap((result) => (result.kind === "moved" ? [result.held] : [])));
+      setBasket(results.flatMap((result) => (result.kind === "skipped" ? [result.node] : [])));
+      void refresh();
+    },
+    [refresh],
+  );
+
+  const putBackLast = useCallback(async () => {
+    const results = await api.restoreItems(lastMoved);
+    setLastMoved(results.flatMap((result) => (result.kind === "blocked" ? [result.at] : [])));
+    await refresh();
+    return results;
+  }, [lastMoved, refresh]);
 
   const startScan = useCallback(
     async (root: ScanRoot) => {
@@ -165,6 +210,10 @@ export function useMemoger() {
       [],
     ),
     clearBasket: useCallback(() => setBasket([]), []),
+    basketFrees,
+    moved,
+    lastMoved,
+    putBackLast,
     startScan,
     cancelScan,
     report,

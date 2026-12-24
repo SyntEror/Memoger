@@ -104,6 +104,7 @@ beforeEach(() => {
     explanation: plain,
   }));
   mocked.openInExplorer.mockResolvedValue(undefined);
+  mocked.reviewRemoval.mockResolvedValue({ safe: [], review: [], refused: [], frees: 0, holding: "C:\\Memoger Holding" });
   mocked.startScan.mockReturnValue(new Promise(() => {}));
   mocked.isWindowMaximized.mockResolvedValue(false);
 });
@@ -575,7 +576,7 @@ it("offers its two entries in the menu", async () => {
   await addButton();
   await userEvent.click(within(await openMenu("View")).getByRole("menuitemradio", { name: "Safe to remove" }));
   await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "roots", verdict: "safe" }));
-  await screen.findByText("item-1");
+  await waitFor(() => within(rows()[0]).getByText("item-1"));
   await userEvent.click(within(await openMenu("Remove")).getByRole("menuitem", { name: "Add to removal list" }));
   expect(within(rows()[0]).queryByRole("img", { name: "On the removal list" })).not.toBeNull();
   within(await openMenu("Remove")).getByRole("menuitem", { name: "Take off removal list" });

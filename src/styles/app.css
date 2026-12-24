@@ -237,11 +237,27 @@ button {
   color: #fff;
 }
 
-/* ---- about ---------------------------------------------------------------------------- */
+/* ---- the app's own dialogs ------------------------------------------------------------ */
 
-.about {
-  width: 400px;
-  padding: var(--s5);
+/* Everything below the title bar, which stays in reach. */
+.scrim {
+  position: fixed;
+  z-index: 5;
+  inset: 36px 0 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--scrim);
+}
+
+.dialog {
+  width: min(780px, 100%);
+  max-height: 100%;
+  min-height: 0;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-l);
   background: var(--surface);
@@ -249,14 +265,182 @@ button {
   box-shadow: var(--shadow);
 }
 
-/* Only while open: a closed dialog must stay hidden. */
-.about[open] {
-  display: grid;
-  gap: var(--s4);
+.dialog:focus-visible {
+  outline: 0; /* the dialog itself only holds the focus until a control has it */
 }
 
-.about::backdrop {
-  background: var(--scrim);
+.dialog h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.dialog h3 {
+  margin: 0;
+  font-size: var(--fs-body);
+}
+
+.dialog .button,
+.tray .button {
+  height: 44px;
+}
+
+.dialog-body {
+  min-height: 0;
+  overflow: hidden auto;
+  display: grid;
+  gap: 14px;
+}
+
+.dialog-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3);
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.dialog-foot .fig {
+  font-size: var(--fs-figure);
+}
+
+.dialog-foot .button + .button:not(.secondary) {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.dialog-foot .button + .button:disabled {
+  border-color: var(--ink-3);
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+.spring {
+  flex: 1;
+}
+
+.lines {
+  display: grid;
+  gap: 6px;
+}
+
+.lines-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.lines ul,
+.results {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-m);
+}
+
+.lines-keep ul {
+  border-style: dashed;
+  background: var(--surface-2);
+}
+
+.lines li,
+.results li {
+  display: flex;
+  gap: var(--s3);
+  padding: 10px var(--s3);
+  overflow-wrap: anywhere;
+}
+
+.lines li + li,
+.results li + li {
+  border-top: 1px solid var(--line);
+}
+
+.lines li > div,
+.results li > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.lines li > .fig {
+  font-size: var(--fs-figure);
+}
+
+.vouch {
+  min-height: 44px;
+  padding: 0 var(--s3);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: var(--r-m);
+  background: var(--surface-2);
+  font-weight: 600;
+}
+
+input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--ink);
+}
+
+.results {
+  min-height: 0;
+  overflow: hidden auto;
+}
+
+.results svg {
+  flex: none;
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.result-skipped,
+.result-refused {
+  background: var(--surface-2);
+}
+
+/* ---- the removal list ----------------------------------------------------------------- */
+
+.tray {
+  padding: 10px var(--s3) 10px var(--s4);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3);
+  border-radius: var(--r-l);
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.tray-frees {
+  flex: 1;
+}
+
+.tray-frees .fig {
+  font-size: var(--fs-figure);
+}
+
+.tray .button {
+  border-color: var(--surface);
+}
+
+.tray .button + .button {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.tray :focus-visible {
+  outline-color: var(--surface);
+}
+
+/* ---- about ---------------------------------------------------------------------------- */
+
+.about {
+  width: 400px;
+  gap: var(--s4);
 }
 
 .about-head {
@@ -265,8 +449,7 @@ button {
   gap: var(--s4);
 }
 
-.about h2 {
-  margin: 0;
+.about .wordmark {
   font-size: 20px;
 }
 
@@ -278,7 +461,7 @@ button {
 }
 
 .about .button {
-  justify-self: end;
+  align-self: end;
 }
 
 /* ---- the screen ---------------------------------------------------------------------- */

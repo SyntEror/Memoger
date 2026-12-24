@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 // The one drawing of the icon. `pnpm tauri icon` makes the window's icons from the same file.
 import icon from "../../docs/brand/icon.svg";
 import * as api from "../api";
+import { Dialog } from "./Dialog";
 import { MenuBar, type MenuDef } from "./MenuBar";
 
 const GLYPH = {
@@ -58,22 +59,20 @@ export function TitleBar({ menus }: { menus: () => MenuDef[] }) {
   );
 }
 
-/** Help, About Memoger. A real modal dialog: the browser keeps the focus inside it and Escape closes it. */
+/** Help, About Memoger. */
 export function AboutDialog({ onClose }: { onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [version, setVersion] = useState("");
 
   useEffect(() => {
-    if (!dialog.current?.open) dialog.current?.showModal();
     api.appVersion().then(setVersion, () => {});
   }, []);
 
   return (
-    <dialog ref={dialog} className="about" aria-label="About Memoger" onClose={onClose}>
+    <Dialog title="About Memoger" className="about" onClose={onClose}>
       <div className="about-head">
         <img src={icon} alt="" width="56" height="56" />
         <div>
-          <h2 className="wordmark">Memoger</h2>
+          <p className="wordmark">Memoger</p>
           <p className="fig quiet">{version && `Version ${version}`}</p>
         </div>
       </div>
@@ -82,13 +81,16 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
         folder by folder.
       </p>
       <div className="about-safety">
-        <p className="label">Read-only · No network</p>
-        <p className="quiet">Memoger changes and removes nothing on the drive, and never follows a link.</p>
+        <p className="label">You decide · No network</p>
+        <p className="quiet">
+          Memoger removes nothing until you confirm it. What you remove waits in its holding area, from where it can be
+          put back. It never follows a link.
+        </p>
       </div>
       <p className="mono quiet">github.com/SyntEror/Memoger</p>
-      <button type="button" className="button" onClick={() => dialog.current?.close()}>
+      <button type="button" className="button" onClick={onClose}>
         Close
       </button>
-    </dialog>
+    </Dialog>
   );
 }

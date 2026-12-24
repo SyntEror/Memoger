@@ -10,15 +10,6 @@ const mocked = vi.mocked(api);
 
 const driveC: Drive = { letter: "C", label: "Local Disk", total: 2000, free: 1000 };
 
-// jsdom has no modal dialogs yet. These stand in for the two calls the About dialog makes.
-HTMLDialogElement.prototype.showModal = function () {
-  this.open = true;
-};
-HTMLDialogElement.prototype.close = function () {
-  this.open = false;
-  this.dispatchEvent(new Event("close"));
-};
-
 /** Opens one of the top menus and returns it. */
 async function openMenu(name: string) {
   const top = screen.getByRole("menuitem", { name });
@@ -214,7 +205,7 @@ it("says what Memoger is and which version in its own About dialog", async () =>
   await userEvent.click(within(await openMenu("Help")).getByRole("menuitem", { name: "About Memoger" }));
   const about = await screen.findByRole("dialog", { name: "About Memoger" });
   await within(about).findByText("Version 0.1.0");
-  within(about).getByText(/changes and removes nothing/);
+  within(about).getByText(/removes nothing until you confirm it/);
   await userEvent.click(within(about).getByRole("button", { name: "Close" }));
   expect(screen.queryByRole("dialog")).toBeNull();
 });

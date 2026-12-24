@@ -2,9 +2,12 @@ import { useRef, useState } from "react";
 import * as api from "./api";
 import { CategoryTiles } from "./components/CategoryTiles";
 import { DetailPanel } from "./components/DetailPanel";
+import { dialogOpen } from "./components/Dialog";
 import { ItemList, type ListHandle } from "./components/ItemList";
 import { SORT_LABEL, VIEW_LABEL, type View } from "./components/ListControls";
 import type { MenuDef } from "./components/MenuBar";
+import { RemovalReview } from "./components/RemovalReview";
+import { RemovalTray } from "./components/RemovalTray";
 import { AboutDialog, TitleBar } from "./components/TitleBar";
 import { TopStrip } from "./components/TopStrip";
 import { formatBytes } from "./format";
@@ -33,6 +36,16 @@ export default function App() {
   const { picture, summary, scanning } = m;
   const list = useRef<ListHandle>(null);
   const [about, setAbout] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+
+  const putBackLast = async () => {
+    try {
+      const blocked = (await m.putBackLast()).flatMap((result) => (result.kind === "blocked" ? [result.why] : []));
+      if (blocked.length) m.report(blocked.join(" "));
+    } catch (error) {
+      m.report(error);
+    }
+  };
 
   /**
    * The top menu. Every entry is something the screen can already do. It is put together
@@ -43,7 +56,7 @@ export default function App() {
     const shown = list.current; // null before a scan and while one runs
     const selected = shown && m.selected;
     const sorts = (Object.keys(SORT_LABEL) as Sort[]).filter((sort) => sort !== "accessed" || summary?.lastAccessRecorded);
-    return [
+    const all: MenuDef[] = [
       {
         label: "File",
         entries: [
@@ -92,6 +105,11 @@ export default function App() {
             disabled: !selected || !shown.canToggle,
             onSelect: () => selected && m.toggleBasket(selected.node),
           },
+          { separator: true },
+          { label: "Review and remove…", disabled: !m.basket.length, onSelect: () => setReviewing(true) },
+          { label: "Clear removal list", disabled: !m.basket.length, onSelect: m.clearBasket },
+          { separator: true },
+          { label: "Put back what was just moved", disabled: !m.lastMoved.length, onSelect: () => void putBackLast() },
         ],
       },
       {
@@ -116,6 +134,12 @@ export default function App() {
       },
       { label: "Help", entries: [{ label: "About Memoger", onSelect: () => setAbout(true) }] },
     ];
+    if (!dialogOpen()) return all;
+    // The title bar stays usable over a dialog, but only to handle the window.
+    return all.map((menu) => ({
+      ...menu,
+      entries: menu.entries.map((entry) => ("onSelect" in entry && entry.label !== "Exit" ? { ...entry, disabled: true } : entry)),
+    }));
   };
 
   return (
@@ -178,7 +202,20 @@ export default function App() {
             </div>
           )
         )}
+        {summary && !scanning && m.basket.length > 0 && (
+          <RemovalTray count={m.basket.length} frees={m.basketFrees} onReview={() => setReviewing(true)} onClear={m.clearBasket} />
+        )}
       </main>
+      {reviewing && summary && (
+        <RemovalReview
+          scan={summary.scan}
+          nodes={m.basket}
+          onClose={() => setReviewing(false)}
+          onMoved={m.moved}
+          onPutBack={m.putBackLast}
+          onError={m.report}
+        />
+      )}
       {about && <AboutDialog onClose={() => setAbout(false)} />}
     </div>
   );
