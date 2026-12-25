@@ -76,6 +76,9 @@ fn the_interface_can_call_exactly_these_commands() {
             "commands::restore_items",
             "commands::empty_holding",
             "commands::open_place",
+            "commands::find_duplicates",
+            "commands::forget_duplicates",
+            "commands::plan_goal",
         ]
     );
 }
@@ -84,7 +87,7 @@ fn the_interface_can_call_exactly_these_commands() {
 fn commands_take_ids_never_paths() {
     let source = include_str!("../src/commands.rs");
     let commands: Vec<&str> = source.split("#[tauri::command").skip(1).collect();
-    assert_eq!(commands.len(), 13);
+    assert_eq!(commands.len(), 16);
     for command in commands {
         let parameters = command.split_once("fn ").unwrap().1.split_once(") ").unwrap().0;
         for banned in ["String", "str", "Path"] {

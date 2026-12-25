@@ -173,10 +173,10 @@ pub fn find_with(
         search.of_bytes.store(alike.iter().map(|candidate| candidate.size).sum(), Ordering::Relaxed);
         let read = search.read_all(alike, true);
         let same = groups(read, |(candidate, read)| (candidate.size, read.print));
+        search.tell(true);
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        search.tell(true);
         let mut sets: Vec<Set> = same
             .0
             .into_iter()
@@ -299,6 +299,14 @@ fn is_on_disk(data: &Metadata) -> bool {
 }
 
 impl Duplicates {
+    /// Keeps what an earlier search of the same scan knew and this one did not come across:
+    /// one that starts at larger files, or after a copy was moved away, forgets nothing.
+    pub fn keep_from(&mut self, before: Duplicates) {
+        let seen: HashSet<NodeId> = self.sets.iter().flat_map(|set| &set.copies).flat_map(|copy| copy.names.clone()).collect();
+        let unseen = |set: &Set| !set.copies.iter().flat_map(|copy| &copy.names).any(|name| seen.contains(name));
+        self.sets.extend(before.sets.into_iter().filter(unseen));
+    }
+
     /// For each name of a copy: `None` when it stays, otherwise the chosen items that take it
     /// (none when it was moved away earlier).
     fn takers(index: &Index, chosen: &HashSet<NodeId>, name: NodeId) -> Option<Vec<NodeId>> {

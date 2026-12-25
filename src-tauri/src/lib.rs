@@ -31,6 +31,9 @@ pub fn run() {
             commands::restore_items,
             commands::empty_holding,
             commands::open_place,
+            commands::find_duplicates,
+            commands::forget_duplicates,
+            commands::plan_goal,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Memoger");

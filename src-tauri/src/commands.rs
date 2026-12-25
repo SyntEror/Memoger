@@ -1,7 +1,8 @@
-//! The thirteen things the interface can ask for. Each forwards to `ops`.
+//! The sixteen things the interface can ask for. Each forwards to `ops`.
 
 use std::sync::Arc;
 
+use memoger_core::duplicates::Progress;
 use memoger_core::query::{Page, Query};
 use memoger_core::rules::Place;
 use memoger_core::volume::Drive;
@@ -9,7 +10,7 @@ use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::dto::{
-    AppError, EmptyResult, HeldList, HeldRef, ItemDetail, ItemRef, RemovalResult, RemovalReview, RestoreResult, ScanProgress,
+    AppError, DuplicatesFound, EmptyResult, GoalPlan, HeldList, HeldRef, ItemDetail, ItemRef, RemovalResult, RemovalReview, RestoreResult, ScanProgress,
     ScanRoot, Summary,
 };
 use crate::ops;
@@ -89,16 +90,43 @@ pub fn list_held(state: App<'_>) -> HeldList {
 }
 
 #[tauri::command(async)]
-pub fn restore_items(state: App<'_>, items: Vec<HeldRef>) -> Vec<RestoreResult> {
+pub fn restore_items(state: App<'_>, items: Vec<HeldRef>) -> Result<Vec<RestoreResult>, AppError> {
     ops::restore_items(&state, items)
 }
 
 #[tauri::command(async)]
-pub fn empty_holding(state: App<'_>, items: Vec<HeldRef>) -> Vec<EmptyResult> {
+pub fn empty_holding(state: App<'_>, items: Vec<HeldRef>) -> Result<Vec<EmptyResult>, AppError> {
     ops::empty_holding(&state, items)
 }
 
 #[tauri::command(async)]
 pub fn open_place(place: Place) -> Result<(), AppError> {
     tauri_plugin_opener::open_url(ops::place_target(place), None::<&str>).map_err(|error| AppError::Io { message: error.to_string() })
+}
+
+#[tauri::command]
+pub async fn find_duplicates(
+    state: App<'_>,
+    scan: u32,
+    min_size: u64,
+    on_progress: Channel<Progress>,
+) -> Result<DuplicatesFound, AppError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ops::find_duplicates(&state, scan, min_size, &|progress| {
+            let _ = on_progress.send(progress);
+        })
+    })
+    .await
+    .map_err(|error| AppError::Io { message: error.to_string() })?
+}
+
+#[tauri::command(async)]
+pub fn forget_duplicates(state: App<'_>, scan: u32) -> Result<(), AppError> {
+    ops::forget_duplicates(&state, scan)
+}
+
+#[tauri::command(async)]
+pub fn plan_goal(state: App<'_>, scan: u32, nodes: Vec<u32>, bytes: u64) -> Result<GoalPlan, AppError> {
+    ops::plan_goal(&state, scan, nodes, bytes)
 }

@@ -92,6 +92,48 @@ pub struct RemovalReview {
     pub holding: String,
 }
 
+/// How a search for duplicates ended. The sets themselves are a list like any other.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicatesFound {
+    pub sets: usize,
+    /// Files that could not be compared: in use, refused, changed or no longer on the disk.
+    pub unread: usize,
+    /// Files whose "last opened" date Windows may have moved.
+    pub dates_may_move: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedItem {
+    pub info: NodeInfo,
+    pub path: String,
+}
+
+/// Which items would free a given amount. Nothing is put on the removal list by asking.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalPlan {
+    /// Safe items to add.
+    pub add: Vec<PlannedItem>,
+    /// What the removal list frees as it is, and with `add`.
+    pub listed: u64,
+    pub total: u64,
+    /// How far `total` stays below the goal.
+    pub short: u64,
+    /// Packages shared between projects: what adding all of these frees on top.
+    pub shared: Option<SharedPackages>,
+    /// Review items to look at when there is a shortfall. Never added by the app.
+    pub review: Vec<PlannedItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedPackages {
+    pub nodes: Vec<u32>,
+    pub frees: u64,
+}
+
 /// One held item. The interface sends this, never a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeldRef {
@@ -151,7 +193,7 @@ pub enum AppError {
     NotFound,
     NotAFolder,
     Cancelled,
-    /// The app runs as administrator: it removes nothing then.
+    /// The app runs as administrator: it changes nothing on the drive then.
     Elevated,
     Io { message: String },
 }

@@ -245,6 +245,17 @@ impl Holding {
         Ok((held, settled))
     }
 
+    /// What is held now, without settling anything: nothing is written, put back or deleted.
+    pub fn look(&self) -> Result<Vec<HeldItem>, HoldError> {
+        if !self.is_there()? {
+            return Ok(Vec::new());
+        }
+        let held = self.read()?.into_values().filter(|record| {
+            matches!(record.state, State::Held | State::Intended) && is_there(&self.held_at(record))
+        });
+        Ok(held.map(|record| record.item).collect())
+    }
+
     /// What is in the holding area without a record that says so, because the journal was damaged
     /// or deleted: Memoger cannot put these back, and must not pass over them.
     pub fn strays(&self) -> Result<Vec<PathBuf>, HoldError> {

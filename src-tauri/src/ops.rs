@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use memoger_core::duplicates;
 use memoger_core::explain::explain;
 use memoger_core::frees::frees_on_disk;
+use memoger_core::goal;
 use memoger_core::holding::{HoldError, Holding};
 use memoger_core::index::{Index, NodeId, NodeKind};
 use memoger_core::query::{Page, Query, Scope};
@@ -17,8 +19,8 @@ use memoger_core::snapshot::{self, Snapshot, Taken};
 use memoger_core::volume::{Drive, fixed_ntfs_drives, reconcile};
 
 use crate::dto::{
-    AppError, EmptyResult, HeldEntry, HeldList, HeldRef, ItemDetail, ItemRef, RemovalLine, RemovalResult, RemovalReview,
-    RestoreResult, ScanProgress, ScanRoot, Summary,
+    AppError, DuplicatesFound, EmptyResult, GoalPlan, HeldEntry, HeldList, HeldRef, ItemDetail, ItemRef, PlannedItem, RemovalLine,
+    RemovalResult, RemovalReview, RestoreResult, ScanProgress, ScanRoot, SharedPackages, Summary,
 };
 use crate::state::{AppState, History, Loaded};
 
@@ -169,36 +171,103 @@ fn line(index: &Index, id: NodeId) -> Result<RemovalLine, AppError> {
     Ok(RemovalLine { info, path: path.to_string_lossy().into_owned(), explanation })
 }
 
-/// Sorts the removal list into what would move and what would not. Changes nothing.
-pub fn review_removal(state: &AppState, scan: u32, nodes: Vec<u32>) -> Result<RemovalReview, AppError> {
-    let mut guard = state.lock();
-    let loaded = current(&mut guard, scan)?;
+/// The removal list, sorted into what would move and what would not.
+struct Sorted {
+    safe: Vec<RemovalLine>,
+    review: Vec<RemovalLine>,
+    refused: Vec<RemovalLine>,
+    /// The ids of `safe` and `review`.
+    going: Vec<NodeId>,
+}
+
+fn sort_out(loaded: &Loaded, nodes: Vec<u32>) -> Result<Sorted, AppError> {
     let index = &loaded.index;
-    let holding = state.drive_of(&loaded.root).and_then(|drive| state.holding_on(drive)).ok_or(AppError::NotFound)?;
     // A folder's id is lower than that of anything inside it, so it comes first.
     let mut ids: Vec<NodeId> = nodes.into_iter().map(NodeId).collect();
     ids.sort_unstable();
     ids.dedup();
-    let (mut safe, mut review, mut refused) = (Vec::new(), Vec::new(), Vec::new());
-    let mut going: Vec<NodeId> = Vec::new();
-    for id in ids {
-        let mut line = line(index, id)?;
+    let lines: Vec<(NodeId, RemovalLine)> = ids.into_iter().map(|id| Ok((id, line(index, id)?))).collect::<Result<_, AppError>>()?;
+    let movable: Vec<NodeId> = lines.iter().filter(|(_, line)| line.explanation.cannot_remove.is_none()).map(|(id, _)| *id).collect();
+    let blocked = loaded.engine.duplicates().map(|known| known.blocked(index, &movable)).unwrap_or_default();
+    let mut sorted = Sorted { safe: Vec::new(), review: Vec::new(), refused: Vec::new(), going: Vec::new() };
+    for (id, mut line) in lines {
         let mut above = line.info.parent;
-        while let Some(at) = above.filter(|at| !going.contains(at)) {
+        while let Some(at) = above.filter(|at| !sorted.going.contains(at)) {
             above = index.info(at).and_then(|info| info.parent);
         }
         if let Some(outer) = above.and_then(|at| index.info(at)) {
             line.explanation.cannot_remove = Some(format!("Already included with {}.", outer.name));
+        } else if let Some(why) = blocked.get(&id) {
+            line.explanation.cannot_remove = Some(why.clone());
         }
         if line.explanation.cannot_remove.is_some() {
-            refused.push(line);
+            sorted.refused.push(line);
             continue;
         }
-        going.push(id);
-        if line.info.verdict == Verdict::Safe { safe.push(line) } else { review.push(line) }
+        sorted.going.push(id);
+        if line.info.verdict == Verdict::Safe { sorted.safe.push(line) } else { sorted.review.push(line) }
     }
-    let frees = frees_on_disk(index, &going);
+    Ok(sorted)
+}
+
+/// Sorts the removal list into what would move and what would not. Changes nothing.
+pub fn review_removal(state: &AppState, scan: u32, nodes: Vec<u32>) -> Result<RemovalReview, AppError> {
+    let mut guard = state.lock();
+    let loaded = current(&mut guard, scan)?;
+    let holding = state.drive_of(&loaded.root).and_then(|drive| state.holding_on(drive)).ok_or(AppError::NotFound)?;
+    let Sorted { safe, review, refused, going } = sort_out(loaded, nodes)?;
+    let frees = frees_on_disk(&loaded.index, &going);
     Ok(RemovalReview { safe, review, refused, frees, holding: holding.folder().to_string_lossy().into_owned() })
+}
+
+/// Which Safe items to add to the removal list so that it frees `bytes`. Changes nothing.
+pub fn plan_goal(state: &AppState, scan: u32, nodes: Vec<u32>, bytes: u64) -> Result<GoalPlan, AppError> {
+    let mut guard = state.lock();
+    let loaded = current(&mut guard, scan)?;
+    let going = sort_out(loaded, nodes)?.going;
+    let index = &loaded.index;
+    let plan = goal::plan(index, &going, bytes, now_ms());
+    let item = |id: &NodeId| Some(PlannedItem { info: index.info(*id)?, path: index.path(*id)?.to_string_lossy().into_owned() });
+    Ok(GoalPlan {
+        add: plan.add.iter().filter_map(item).collect(),
+        listed: plan.listed,
+        total: plan.total,
+        short: plan.short,
+        shared: plan.shared.map(|shared| SharedPackages { nodes: shared.items.iter().map(|id| id.0).collect(), frees: shared.frees }),
+        review: plan.review.iter().filter_map(item).collect(),
+    })
+}
+
+/// Compares the contents of the Review files of at least `min_size` bytes. The scan is only
+/// locked to pick the files and to keep the answer, so the lists stay usable meanwhile; another
+/// scan or a removal has to wait. `cancel_scan` stops it.
+pub fn find_duplicates(
+    state: &AppState,
+    scan: u32,
+    min_size: u64,
+    on_progress: &(dyn Fn(duplicates::Progress) + Sync),
+) -> Result<DuplicatesFound, AppError> {
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err(AppError::ScanRunning);
+    }
+    let _running = Running(&state.scanning);
+    state.cancel.store(false, Ordering::SeqCst);
+    let files = duplicates::candidates(&current(&mut state.lock(), scan)?.index, min_size);
+    let mut found = duplicates::find(files, &state.cancel, on_progress).ok_or(AppError::Cancelled)?;
+    let answer = DuplicatesFound { sets: found.sets.len(), unread: found.unread, dates_may_move: found.dates_may_move };
+    let mut guard = state.lock();
+    let engine = &mut current(&mut guard, scan)?.engine;
+    if let Some(before) = engine.duplicates() {
+        found.keep_from(before.clone());
+    }
+    engine.set_duplicates(Some(found));
+    Ok(answer)
+}
+
+/// Drops what the searches found, and with it the rule that the last copy stays.
+pub fn forget_duplicates(state: &AppState, scan: u32) -> Result<(), AppError> {
+    current(&mut state.lock(), scan)?.engine.set_duplicates(None);
+    Ok(())
 }
 
 /// Moves the items into the holding area of their drive, each one read again first. The scan
@@ -234,7 +303,8 @@ pub fn remove_items(
         Outcome::Refused { why } => RemovalResult::Refused { node: id.0, why },
     };
     let holding_for = |_: &std::path::Path| Holding::at(folder.clone());
-    let done = remove(&mut loaded.index, &items, &classifier, &holding_for, now_ms(), None, &mut |id, outcome| {
+    let known = loaded.engine.duplicates();
+    let done = remove(&mut loaded.index, &items, &classifier, &holding_for, now_ms(), known, &mut |id, outcome| {
         on_done(result(id, outcome))
     });
     for (id, outcome) in &done {
@@ -246,13 +316,14 @@ pub fn remove_items(
     Ok(done.iter().map(|(id, outcome)| result(*id, outcome)).collect())
 }
 
-/// Everything held, on every drive. Creates nothing.
+/// Everything held, on every drive. Creates nothing, and as administrator settles nothing.
 pub fn list_held(state: &AppState) -> HeldList {
     let _holding = state.lock_holding();
     let mut list = HeldList::default();
     for drive in state.holding_drives() {
         let Some(holding) = state.holding_on(drive) else { continue };
-        match holding.open(now_ms()) {
+        let opened = if state.elevated { holding.look().map(|items| (items, Vec::new())) } else { holding.open(now_ms()) };
+        match opened {
             Ok((items, settled)) => {
                 list.items.extend(items.into_iter().map(|item| HeldEntry { at: HeldRef { drive, id: item.id }, item }));
                 list.settled.extend(settled);
@@ -288,7 +359,10 @@ fn lost_track_of(strays: &[PathBuf]) -> String {
 }
 
 /// Puts items back where they came from. Never overwrites.
-pub fn restore_items(state: &AppState, items: Vec<HeldRef>) -> Vec<RestoreResult> {
+pub fn restore_items(state: &AppState, items: Vec<HeldRef>) -> Result<Vec<RestoreResult>, AppError> {
+    if state.elevated {
+        return Err(AppError::Elevated);
+    }
     let _holding = state.lock_holding();
     let restore = |at: HeldRef| match on_drive(state, at).and_then(|holding| holding.restore(at.id, now_ms())) {
         Ok(path) => {
@@ -311,11 +385,14 @@ pub fn restore_items(state: &AppState, items: Vec<HeldRef>) -> Vec<RestoreResult
             },
         },
     };
-    items.into_iter().map(restore).collect()
+    Ok(items.into_iter().map(restore).collect())
 }
 
 /// Deletes exactly these held items for good.
-pub fn empty_holding(state: &AppState, items: Vec<HeldRef>) -> Vec<EmptyResult> {
+pub fn empty_holding(state: &AppState, items: Vec<HeldRef>) -> Result<Vec<EmptyResult>, AppError> {
+    if state.elevated {
+        return Err(AppError::Elevated);
+    }
     let _holding = state.lock_holding();
     let empty = |at: HeldRef| match on_drive(state, at).and_then(|holding| holding.empty(at.id, now_ms())) {
         Ok(()) => {
@@ -334,7 +411,7 @@ pub fn empty_holding(state: &AppState, items: Vec<HeldRef>) -> Vec<EmptyResult> 
             },
         },
     };
-    items.into_iter().map(empty).collect()
+    Ok(items.into_iter().map(empty).collect())
 }
 
 fn on_drive(state: &AppState, at: HeldRef) -> Result<Holding, HoldError> {
@@ -794,6 +871,152 @@ mod tests {
     }
 
     #[test]
+    fn every_way_to_change_the_drive_is_off_when_elevated() {
+        let mut r = real();
+        let refs = held_refs(&r.remove(&[r"app\node_modules"]));
+        r.state.elevated = true;
+        let held = r.tmp.path().join(r"Held\items\1\node_modules");
+        assert!(matches!(restore_items(&r.state, refs.clone()), Err(AppError::Elevated)));
+        assert!(matches!(empty_holding(&r.state, refs), Err(AppError::Elevated)));
+        assert!(held.exists() && !r.at(r"app\node_modules").exists());
+    }
+
+    #[test]
+    fn listing_the_holding_area_as_administrator_settles_nothing() {
+        // Settling finishes a deletion that was interrupted: that is a change to the drive.
+        let mut r = real();
+        r.remove(&[r"app\node_modules", r"app\src"]);
+        let journal = r.tmp.path().join(r"Held\journal.jsonl");
+        let mut text = std::fs::read_to_string(&journal).unwrap();
+        text.push_str("{\"op\":\"emptying\",\"id\":1,\"at\":5}\n");
+        std::fs::write(&journal, &text).unwrap();
+        r.state.elevated = true;
+        let list = list_held(&r.state);
+        assert_eq!((list.items.len(), list.settled.len(), list.unusable.len()), (1, 0, 0));
+        assert!(r.tmp.path().join(r"Held\items\1\node_modules").exists());
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), text);
+        r.state.elevated = false;
+        assert_eq!(list_held(&r.state).settled.len(), 1);
+    }
+
+    // Duplicates and the goal.
+
+    /// `real`, with two files of the same contents beside the project.
+    fn with_copies() -> Real {
+        let mut r = real();
+        for name in ["one.bin", "two.bin"] {
+            std::fs::write(r.at(name), vec![9u8; 200_000]).unwrap();
+        }
+        let root = r.tmp.path().join("work");
+        let index = scan(&root, Classifier::new(vec![]), &[], &ScanOptions::default(), &AtomicBool::new(false), &mut |_, _| {});
+        r.scan = r.state.load(index.unwrap(), root, false);
+        r
+    }
+
+    fn sets(r: &Real) -> Vec<memoger_core::query::CopiesRow> {
+        let page = query_rows(&r.state, r.scan, Query { scope: Scope::Duplicates, ..files_query() }).unwrap();
+        page.rows
+            .into_iter()
+            .map(|row| match row {
+                memoger_core::query::Row::Copies(set) => set,
+                _ => panic!("expected a set"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn duplicates_are_found_listed_protected_and_forgotten() {
+        let r = with_copies();
+        assert!(sets(&r).is_empty(), "nothing before it is asked for");
+        let found = find_duplicates(&r.state, r.scan, 100_000, &|_| ()).unwrap();
+        assert_eq!((found.sets, found.unread), (1, 0));
+        let set = &sets(&r)[0];
+        assert_eq!((set.size, set.copies.len()), (200_000, 2));
+        assert_eq!(set.copies[0].path, r.at("one.bin").to_string_lossy());
+        assert_eq!(set.copies[0].nodes, [NodeId(r.node("one.bin"))]);
+        assert_eq!(set.copies[0].inside, [NodeId(0)]);
+
+        let both = vec![r.node("one.bin"), r.node("two.bin")];
+        let review = review_removal(&r.state, r.scan, both.clone()).unwrap();
+        assert_eq!((review.review.len(), review.refused.len(), review.frees), (0, 2, 0));
+        assert!(review.refused[0].explanation.cannot_remove.as_ref().unwrap().contains("every copy"));
+        let done = remove_items(&r.state, r.scan, both.clone(), &mut |_| ()).unwrap();
+        assert!(done.iter().all(|result| matches!(result, RemovalResult::Refused { .. })), "{done:?}");
+
+        forget_duplicates(&r.state, r.scan).unwrap();
+        assert!(sets(&r).is_empty());
+        assert_eq!(review_removal(&r.state, r.scan, both.clone()).unwrap().review.len(), 2);
+        assert_eq!(held_refs(&remove_items(&r.state, r.scan, both, &mut |_| ()).unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn a_set_with_one_copy_left_is_no_longer_listed_but_still_protected() {
+        let r = with_copies();
+        find_duplicates(&r.state, r.scan, 1, &|_| ()).unwrap();
+        r.remove(&["one.bin"]);
+        assert!(sets(&r).is_empty());
+        // Searching again does not forget: the copy that is held can still be deleted for good.
+        find_duplicates(&r.state, r.scan, 1, &|_| ()).unwrap();
+        assert!(matches!(&r.remove(&["two.bin"])[..], [RemovalResult::Refused { .. }]));
+    }
+
+    #[test]
+    fn an_item_inside_one_that_may_not_go_stands_on_its_own() {
+        let r = with_copies();
+        std::fs::create_dir(r.at("in")).unwrap();
+        for (from, to) in [("one.bin", r"in\one.bin"), (r"app\src\main.ts", r"in\main.ts")] {
+            std::fs::rename(r.at(from), r.at(to)).unwrap();
+        }
+        let root = r.tmp.path().join("work");
+        let index = scan(&root, Classifier::new(vec![]), &[], &ScanOptions::default(), &AtomicBool::new(false), &mut |_, _| {});
+        let r = Real { scan: r.state.load(index.unwrap(), root, false), ..r };
+        find_duplicates(&r.state, r.scan, 1, &|_| ()).unwrap();
+        let review = review_removal(&r.state, r.scan, ["in", r"in\main.ts", "two.bin"].map(|path| r.node(path)).to_vec()).unwrap();
+        assert_eq!((review.review.len(), review.refused.len()), (1, 2));
+        assert_eq!(review.review[0].info.name, "main.ts");
+    }
+
+    #[test]
+    fn a_search_keeps_to_its_scan_and_never_overlaps_one() {
+        let r = with_copies();
+        assert!(matches!(find_duplicates(&r.state, 99, 1, &|_| ()), Err(AppError::StaleScan)));
+        assert!(matches!(forget_duplicates(&r.state, 99), Err(AppError::StaleScan)));
+        r.state.scanning.store(true, Ordering::SeqCst);
+        assert!(matches!(find_duplicates(&r.state, r.scan, 1, &|_| ()), Err(AppError::ScanRunning)));
+        r.state.scanning.store(false, Ordering::SeqCst);
+
+        // While it reads, the lists answer, a removal does not start, and Cancel stops it.
+        let state = &r.state;
+        let (one, listed) = (r.node("one.bin"), std::sync::atomic::AtomicUsize::new(0));
+        let result = find_duplicates(state, r.scan, 1, &|_| {
+            listed.store(query_rows(state, r.scan, files_query()).unwrap().total, Ordering::SeqCst);
+            assert!(matches!(remove_items(state, r.scan, vec![one], &mut |_| ()), Err(AppError::ScanRunning)));
+            cancel_scan(state);
+        });
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert!(listed.load(Ordering::SeqCst) > 0);
+        assert!(sets(&r).is_empty());
+        assert!(!r.state.scanning.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_goal_is_planned_from_what_the_review_would_move() {
+        let (s, scan) = judged();
+        let nodes = vec![judged_node(r"C:\code\app\src"), judged_node(r"C:\Windows")];
+        let plan = plan_goal(&s, scan, nodes.clone(), 50).unwrap();
+        let added: Vec<u32> = plan.add.iter().map(|item| item.info.id.0).collect();
+        assert_eq!(added, [judged_node(r"C:\code\app\node_modules")]);
+        assert_eq!((plan.listed, plan.total, plan.short), (10, 110, 0));
+        assert!(plan.add[0].path.ends_with("node_modules"));
+        // The same figure as the review of the list with what was added.
+        let review = review_removal(&s, scan, nodes.into_iter().chain(added).collect()).unwrap();
+        assert_eq!(review.frees, plan.total);
+        assert_eq!(plan_goal(&s, scan, vec![], 1_000).unwrap().short, 900);
+        assert!(matches!(plan_goal(&s, 99, vec![], 1), Err(AppError::StaleScan)));
+        assert!(matches!(plan_goal(&s, scan, vec![9_999], 1), Err(AppError::NotFound)));
+    }
+
+    #[test]
     fn remove_then_restore_brings_the_row_back() {
         let r = real();
         assert_eq!(r.safe_rows(), 1);
@@ -805,7 +1028,7 @@ mod tests {
         assert_eq!((list.items.len(), list.items[0].at, list.unusable.len()), (1, refs[0], 0));
         assert_eq!((list.size, list.frees), (list.items[0].item.size, list.items[0].item.frees));
 
-        let back = restore_items(&r.state, refs);
+        let back = restore_items(&r.state, refs).unwrap();
         assert!(matches!(&back[..], [RestoreResult::Restored { path, .. }] if *path == r.at(r"app\node_modules").to_string_lossy()));
         assert!(r.at(r"app\node_modules\x\index.js").exists());
         assert_eq!(r.safe_rows(), 1);
@@ -818,7 +1041,7 @@ mod tests {
         let refs = held_refs(&r.remove(&[r"app\node_modules"]));
         std::fs::create_dir(r.at(r"app\node_modules")).unwrap();
         let why = "Something is there now, so it was not put back. Move or rename what is there, then try again.";
-        assert!(matches!(&restore_items(&r.state, refs)[..], [RestoreResult::Blocked { why: told, .. }] if told == why));
+        assert!(matches!(&restore_items(&r.state, refs).unwrap()[..], [RestoreResult::Blocked { why: told, .. }] if told == why));
         assert_eq!(list_held(&r.state).items.len(), 1);
         assert_eq!(r.safe_rows(), 0, "it is not listed again");
     }
@@ -827,7 +1050,7 @@ mod tests {
     fn empty_deletes_for_good_and_only_what_was_chosen() {
         let r = real();
         let refs = held_refs(&r.remove(&[r"app\node_modules", r"app\src"]));
-        assert!(matches!(empty_holding(&r.state, vec![refs[0]])[..], [EmptyResult::Emptied { at }] if at == refs[0]));
+        assert!(matches!(empty_holding(&r.state, vec![refs[0]]).unwrap()[..], [EmptyResult::Emptied { at }] if at == refs[0]));
         let left = list_held(&r.state).items;
         assert_eq!((left.len(), left[0].at), (1, refs[1]));
     }
@@ -837,8 +1060,8 @@ mod tests {
         let r = real();
         let unknown = "Memoger has no record of that item.";
         for (state, at) in [(&r.state, HeldRef { drive: 'T', id: 7 }), (&AppState::new(), HeldRef { drive: '#', id: 1 })] {
-            assert!(matches!(&restore_items(state, vec![at])[..], [RestoreResult::Blocked { why, .. }] if why == unknown));
-            assert!(matches!(&empty_holding(state, vec![at])[..], [EmptyResult::Failed { why, .. }] if why == unknown));
+            assert!(matches!(&restore_items(state, vec![at]).unwrap()[..], [RestoreResult::Blocked { why, .. }] if why == unknown));
+            assert!(matches!(&empty_holding(state, vec![at]).unwrap()[..], [EmptyResult::Failed { why, .. }] if why == unknown));
         }
         assert!(!r.tmp.path().join("Held").exists());
     }

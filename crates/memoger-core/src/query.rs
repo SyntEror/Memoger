@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::category::Category;
+use crate::duplicates::Duplicates;
 use crate::index::{Index, Node, NodeId, NodeInfo, NodeKind};
 use crate::frees::link_counts;
 use crate::leftovers::{Project, projects};
@@ -40,6 +41,10 @@ pub enum Scope {
     Projects { idle_days: Option<u32> },
     /// The Safe build output of the project whose folder this is.
     ProjectFolders { project: NodeId },
+    /// The sets of files with the same contents that the last search found, what keeping one copy
+    /// frees the most first, whatever sort is asked for. A set with fewer than two copies in
+    /// place is left out. Only the text filter applies, to the copies' names.
+    Duplicates,
     /// The folders that gained the most since the earlier scan taken at that time, which
     /// `QueryEngine::compare_with` was given. Largest gain first, whatever sort is asked for.
     /// Only the category and text filters apply.
@@ -134,6 +139,7 @@ pub enum Row {
     Item(NodeInfo),
     Grown(GrownRow),
     Project(ProjectRow),
+    Copies(CopiesRow),
     /// For category, age-band and verdict groups the label is the key: the interface has the words.
     #[serde(rename_all = "camelCase")]
     Group { key: String, label: String, disk_size: u64, count: u64 },
@@ -149,6 +155,31 @@ pub struct GrownRow {
     /// `None` when it was not there, or was under 10 MB.
     pub then: Option<u64>,
     pub gain: u64,
+}
+
+/// Files with exactly the same contents.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopiesRow {
+    /// The nominal size of each.
+    pub size: u64,
+    /// What keeping one copy gives back at most.
+    pub frees: u64,
+    pub copies: Vec<CopyRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyRow {
+    pub info: NodeInfo,
+    pub path: String,
+    /// Every name of this one file. It leaves the drive when all of them go.
+    pub nodes: Vec<NodeId>,
+    /// The folders around the first name, up to the scan's root: with one of them on the
+    /// removal list, this copy goes too.
+    pub inside: Vec<NodeId>,
+    /// Moved to the holding area.
+    pub gone: bool,
 }
 
 /// A project and what it could rebuild.
@@ -181,6 +212,8 @@ enum Answer {
     Groups(Vec<Row>),
     Grown(Vec<Grown>),
     Projects(Vec<Project>),
+    /// Places in `Duplicates::sets`.
+    Copies(Vec<usize>),
 }
 
 /// Runs queries against one index and remembers the last full answer, so paging through it
@@ -192,6 +225,7 @@ pub struct QueryEngine {
     last: Option<((Scope, Filter, Sort, bool, u32), Answer)>,
     /// The earlier scan the drive is compared with.
     earlier: Option<Snapshot>,
+    duplicates: Option<Duplicates>,
 }
 
 impl QueryEngine {
@@ -207,6 +241,16 @@ impl QueryEngine {
     /// Whether the scan taken at that time is the one it looks back at.
     pub fn compares_with(&self, at_ms: i64) -> bool {
         self.earlier.as_ref().is_some_and(|earlier| earlier.of.at_ms == at_ms)
+    }
+
+    /// What the last search for duplicates found, or `None` to forget it.
+    pub fn set_duplicates(&mut self, duplicates: Option<Duplicates>) {
+        self.duplicates = duplicates;
+        self.last = None;
+    }
+
+    pub fn duplicates(&self) -> Option<&Duplicates> {
+        self.duplicates.as_ref()
     }
 
     /// `now_ms` is today, for the age bands.
@@ -249,6 +293,25 @@ impl QueryEngine {
                 };
                 Page { total: all.len(), rows: all.iter().skip(q.offset).take(limit).filter_map(row).collect() }
             }
+            Answer::Copies(all) => {
+                let sets = self.duplicates.as_ref().map(|known| known.sets.as_slice()).unwrap_or_default();
+                let copy = |copy: &crate::duplicates::Copy| {
+                    let name = copy.names[0];
+                    let mut inside = Vec::new();
+                    let mut above = index.info(name)?.parent;
+                    while let Some(at) = above {
+                        inside.push(at);
+                        above = index.info(at)?.parent;
+                    }
+                    let path = index.path(name)?.to_string_lossy().into_owned();
+                    Some(CopyRow { info: index.info(name)?, path, nodes: copy.names.clone(), inside, gone: copy.is_gone(index) })
+                };
+                let row = |&at: &usize| {
+                    let set = &sets[at];
+                    Row::Copies(CopiesRow { size: set.size, frees: set.frees(index), copies: set.copies.iter().filter_map(copy).collect() })
+                };
+                Page { total: all.len(), rows: all.iter().skip(q.offset).take(limit).map(row).collect() }
+            }
             Answer::Projects(all) => {
                 let row = |project: &Project| {
                     let path = index.path(project.root)?.to_string_lossy().into_owned();
@@ -272,6 +335,17 @@ impl QueryEngine {
                         && text.as_deref().is_none_or(|t| contains_lower(index.name(grown.id), t))
                 });
                 Answer::Grown(grown)
+            }
+            Scope::Duplicates => {
+                let sets = self.duplicates.as_ref().map(|known| known.sets.as_slice()).unwrap_or_default();
+                let text = search_text(&q.filter);
+                let shown = |set: &crate::duplicates::Set| {
+                    set.copies.iter().filter(|copy| !copy.is_gone(index)).count() > 1
+                        && text.as_deref().is_none_or(|t| set.copies.iter().any(|copy| contains_lower(index.name(copy.names[0]), t)))
+                };
+                let mut all: Vec<usize> = (0..sets.len()).filter(|&at| shown(&sets[at])).collect();
+                all.sort_by_key(|&at| std::cmp::Reverse(sets[at].frees(index)));
+                Answer::Copies(all)
             }
             _ => list(index, q, now_s),
         }
@@ -346,7 +420,9 @@ fn list(index: &Index, q: &Query, now_s: i64) -> Answer {
             let folders = projects(index, None).into_iter().find(|p| p.root == *project).map(|p| p.folders).unwrap_or_default();
             topmost(index, q, text.as_deref(), &|id, _| folders.binary_search(&NodeId(id)).is_ok())
         }
+        // Answered by the engine, which holds what they need.
         Scope::Grew { .. } => Answer::Grown(Vec::new()),
+        Scope::Duplicates => Answer::Copies(Vec::new()),
     }
 }
 
