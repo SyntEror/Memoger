@@ -25,6 +25,12 @@ pub enum Scope {
     /// scan root, which is never listed itself. The category, owner and text filters apply, to
     /// the row itself.
     Roots { verdict: Verdict },
+    /// The topmost files and folders of at least `min_size` bytes where nothing, at any depth,
+    /// was created or changed in the last `days` days. What must be kept, a folder that holds
+    /// such a thing, and one that holds a folder Windows refused are never listed. The category,
+    /// owner and text filters apply, to the row itself.
+    #[serde(rename_all = "camelCase")]
+    Untouched { min_size: u64, days: u32 },
     /// The folders that gained the most since the earlier scan taken at that time, which
     /// `QueryEngine::compare_with` was given. Largest gain first, whatever sort is asked for.
     /// Only the category and text filters apply.
@@ -284,28 +290,59 @@ fn list(index: &Index, q: &Query, now_s: i64) -> Answer {
             let matcher = Matcher::new(index, &q.filter, text.as_deref(), now_s);
             Answer::Groups(groups(index, *by, &matcher, q.sort, q.descending, now_s))
         }
-        Scope::Roots { verdict } => {
-            let nodes = index.nodes();
-            let owners = owner_matches(index, &q.filter);
-            // The root, item 0, is skipped.
-            let mut ids: Vec<NodeId> = (1..nodes.len() as u32)
-                .into_par_iter()
-                .filter(|&id| {
-                    let node = &nodes[id as usize];
-                    index.verdict(id) == *verdict
-                        && (node.parent == 0 || index.verdict(node.parent) != *verdict)
-                        && !node.is_gone()
-                        && q.filter.category.is_none_or(|c| node.category() == c)
-                        && owners.as_ref().is_none_or(|ok| ok[node.owner as usize])
-                        && text.as_deref().is_none_or(|t| contains_lower(index.name(NodeId(id)), t))
-                })
-                .map(NodeId)
-                .collect();
-            sort_items(index, &mut ids, q.sort, q.descending, &|id: NodeId| nodes[id.0 as usize].disk_size);
-            Answer::Items(ids)
+        Scope::Roots { verdict } => topmost(index, q, text.as_deref(), &|id, node| {
+            index.verdict(id) == *verdict && (node.parent == 0 || index.verdict(node.parent) != *verdict)
+        }),
+        Scope::Untouched { min_size, days } => {
+            let touched = touched(index, now_s - *days as i64 * 86_400);
+            topmost(index, q, text.as_deref(), &|id, node| {
+                !touched[id as usize]
+                    && (node.parent == 0 || touched[node.parent as usize])
+                    && node.kind() != NodeKind::Link
+                    && node.disk_size >= *min_size
+            })
         }
         Scope::Grew { .. } => Answer::Grown(Vec::new()),
     }
+}
+
+/// The items `chosen` picks that pass the filters a row of its own can answer. The root,
+/// item 0, is never one of them.
+fn topmost(index: &Index, q: &Query, text: Option<&str>, chosen: &(dyn Fn(u32, &Node) -> bool + Sync)) -> Answer {
+    let nodes = index.nodes();
+    let owners = owner_matches(index, &q.filter);
+    let mut ids: Vec<NodeId> = (1..nodes.len() as u32)
+        .into_par_iter()
+        .filter(|&id| {
+            let node = &nodes[id as usize];
+            chosen(id, node)
+                && !node.is_gone()
+                && q.filter.category.is_none_or(|c| node.category() == c)
+                && owners.as_ref().is_none_or(|ok| ok[node.owner as usize])
+                && text.is_none_or(|t| contains_lower(index.name(NodeId(id)), t))
+        })
+        .map(NodeId)
+        .collect();
+    sort_items(index, &mut ids, q.sort, q.descending, &|id: NodeId| nodes[id.0 as usize].disk_size);
+    Answer::Items(ids)
+}
+
+/// Per item: it, or anything in it, was created or changed after `cutoff_s`, must be kept, or
+/// could not be read. A missing date is never "old".
+fn touched(index: &Index, cutoff_s: i64) -> Vec<bool> {
+    let nodes = index.nodes();
+    let recent = |seconds: u32| seconds == 0 || seconds as i64 > cutoff_s;
+    let mut touched = vec![false; nodes.len()];
+    // From the end every folder is told by everything in it before it tells the one around it.
+    for id in (1..nodes.len()).rev() {
+        let node = &nodes[id];
+        touched[id] |= recent(node.created)
+            || recent(node.modified)
+            || node.is_unreadable()
+            || index.verdict(id as u32) == Verdict::Keep;
+        touched[node.parent as usize] |= touched[id];
+    }
+    touched
 }
 
 /// Per owner slot (0 is "no owner"): does it carry the wanted name? `None` when any will do.
@@ -596,6 +633,70 @@ mod tests {
         assert_eq!(rows(engine.run(&now, &Query { filter, ..grew.clone() }, NOW)), [films]);
         // An answer about another earlier scan is never given.
         assert_eq!(engine.run(&now, &query(Scope::Grew { since: 6 }), NOW).total, 0);
+    }
+
+    /// Untouched for a year, 100 bytes or more.
+    fn untouched() -> Scope {
+        Scope::Untouched { min_size: 100, days: 365 }
+    }
+
+    /// Changed and created that many days ago.
+    fn old(entry: crate::winfs::RawEntry, changed: i64, created: i64) -> crate::winfs::RawEntry {
+        crate::fixtures::aged(entry, NOW, changed, created)
+    }
+
+    #[test]
+    fn untouched_lists_the_topmost_items_nothing_new_is_in() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![old(dir("films", 0), 500, 500), old(dir("work", 0), 500, 500), old(file("small.bin", 0, 99), 500, 500)]);
+        t.list(r"C:\films", vec![old(dir("trip", 0), 500, 500), old(file("a.mp4", 0, 300), 500, 500)]);
+        t.list(r"C:\films\trip", vec![old(file("b.mp4", 0, 200), 500, 500)]);
+        t.list(r"C:\work", vec![old(dir("live", 0), 500, 500), old(dir("done", 0), 500, 500), old(file("big.iso", 0, 150), 400, 900)]);
+        // One new file deep inside: not this folder, but its old siblings.
+        t.list(r"C:\work\live", vec![old(dir("deep", 0), 500, 500)]);
+        t.list(r"C:\work\live\deep", vec![old(file("new.txt", 0, 1), 3, 500), old(file("old.bin", 0, 110), 500, 500)]);
+        t.list(r"C:\work\done", vec![old(file("c.bin", 0, 120), 366, 366)]);
+        let i = t.finish_at(&[], NOW);
+        let page = run(&i, &query(untouched()));
+        let found: Vec<(String, u64)> = [("films", 500), ("big.iso", 150), ("done", 120), ("old.bin", 110)].map(|(n, s)| (n.to_string(), s)).into();
+        assert_eq!(items(&page), found);
+        let wider = Scope::Untouched { min_size: 0, days: 2 };
+        assert_eq!(names(&run(&i, &query(wider))), ["films", "work", "small.bin"]);
+        let filter = Filter { text: Some("ISO".into()), ..Filter::default() };
+        assert_eq!(names(&run(&i, &Query { filter, ..query(untouched()) })), ["big.iso"]);
+    }
+
+    #[test]
+    fn a_recent_copy_of_an_old_file_is_not_untouched() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        let undated = file("undated.bin", 0, 500);
+        t.list(r"C:\", vec![old(file("copied.mp4", 0, 500), 4000, 1), old(file("kept.mp4", 0, 500), 4000, 4000), undated]);
+        assert_eq!(names(&run(&t.finish_at(&[], NOW), &query(untouched()))), ["kept.mp4"]);
+    }
+
+    #[test]
+    fn untouched_leaves_out_what_must_be_kept_and_what_windows_refused() {
+        let mut t = Tree::new(r"C:\", vec![ruled(r"C:\mix\app", RuleId::InstalledProgram), ruled(r"C:\Windows", RuleId::System)]);
+        let folder = |name: &str| old(dir(name, 0), 500, 500);
+        let big = |name: &str| old(file(name, 0, 500), 500, 500);
+        t.list(r"C:\", vec![folder("mix"), folder("Windows"), folder("half")]);
+        t.list(r"C:\Windows", vec![big("w.dll")]);
+        t.list(r"C:\mix", vec![folder("app"), folder("own")]).list(r"C:\mix\app", vec![big("app.exe")]).list(r"C:\mix\own", vec![big("o.bin")]);
+        t.list(r"C:\half", vec![folder("locked"), big("h.bin")]);
+        let locked = t.dir_id(r"C:\half\locked");
+        t.builder.mark_unreadable(locked);
+        let mut i = t.finish_at(&[], NOW);
+        let mut found = names(&run(&i, &query(untouched())));
+        found.sort();
+        assert_eq!(found, ["h.bin", "own"]);
+        i.mark_gone(find(&i, r"C:\mix\own"));
+        assert_eq!(names(&run(&i, &query(untouched()))), ["h.bin"]);
+    }
+
+    #[test]
+    fn untouched_crosses_the_wire_in_camel_case() {
+        let scope: Scope = serde_json::from_str(r#"{"kind":"untouched","minSize":7,"days":30}"#).unwrap();
+        assert_eq!(scope, Scope::Untouched { min_size: 7, days: 30 });
     }
 
     #[test]
