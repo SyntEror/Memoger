@@ -3,6 +3,8 @@ import * as api from "./api";
 import { CategoryTiles } from "./components/CategoryTiles";
 import { DetailPanel } from "./components/DetailPanel";
 import { dialogOpen } from "./components/Dialog";
+import { CopiesPanel, FIRST_MIN_SIZE } from "./components/Duplicates";
+import { GoalDialog } from "./components/GoalDialog";
 import { HoldingArea } from "./components/HoldingArea";
 import { ItemList, type ListHandle } from "./components/ItemList";
 import { isSmart, SORT_LABEL, VIEW_LABEL, type View } from "./components/ListControls";
@@ -13,7 +15,7 @@ import { ProjectPanel } from "./components/SmartViews";
 import { AboutDialog, TitleBar } from "./components/TitleBar";
 import { TopStrip } from "./components/TopStrip";
 import { formatBytes } from "./format";
-import type { ProjectRow, ScanRoot, Sort } from "./types";
+import type { CopiesRow, ProjectRow, ScanRoot, Sort } from "./types";
 import { useMemoger } from "./useMemoger";
 
 /** The scan root's folders, filling in while the scan runs. */
@@ -36,9 +38,12 @@ function LiveFolders({ folders }: { folders: [name: string, bytes: number][] }) 
 export default function App() {
   const m = useMemoger();
   const { picture, summary, scanning } = m;
+  const busy = scanning || m.searching !== null;
   const list = useRef<ListHandle>(null);
   /** The selected row, when it stands for more than one item. */
-  const [many, setMany] = useState<ProjectRow | null>(null);
+  const [many, setMany] = useState<ProjectRow | CopiesRow | null>(null);
+  const [minSize, setMinSize] = useState(FIRST_MIN_SIZE);
+  const [goal, setGoal] = useState(false);
   const [about, setAbout] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [holding, setHolding] = useState(false);
@@ -82,17 +87,17 @@ export default function App() {
         entries: [
           ...m.drives.map((drive) => ({
             label: `Scan ${drive.letter}:`,
-            disabled: scanning,
+            disabled: busy,
             onSelect: () => scan({ kind: "drive", letter: drive.letter }),
           })),
-          { label: "Scan again", disabled: scanning || !summary, onSelect: scanAgain },
+          { label: "Scan again", disabled: busy || !summary, onSelect: scanAgain },
           { separator: true },
           {
             label: "Scan only the selected folder",
-            disabled: !selected || shown.selectedKind !== "dir",
+            disabled: busy || !selected || shown.selectedKind !== "dir",
             onSelect: () => selected && scan({ kind: "folder", item: selected }),
           },
-          { label: "Cancel scan", disabled: !scanning, onSelect: m.cancelScan },
+          { label: m.searching ? "Cancel the search" : "Cancel scan", disabled: !busy, onSelect: m.cancelScan },
           { separator: true },
           {
             label: "Open in File Explorer",
@@ -130,6 +135,7 @@ export default function App() {
             onSelect: () => selected && m.toggleBasket(selected.node),
           },
           { separator: true },
+          { label: "Free up space…", disabled: scanning || !summary || summary.elevated, onSelect: () => setGoal(true) },
           { label: "Review and remove…", disabled: !m.basket.length, onSelect: () => setReviewing(true) },
           { label: "Clear removal list", disabled: !m.basket.length, onSelect: m.clearBasket },
           { separator: true },
@@ -194,7 +200,7 @@ export default function App() {
             bytes={picture.categoryBytes}
             whole={picture.whole}
             active={m.query.filter.category ?? null}
-            disabled={scanning || m.query.scope.kind === "projects"}
+            disabled={scanning || ["projects", "duplicates"].includes(m.query.scope.kind)}
             onPick={(category) => m.setQuery({ ...m.query, filter: { ...m.query.filter, category }, offset: 0 })}
           />
         )}
@@ -219,6 +225,15 @@ export default function App() {
                 setQuery={m.setQuery}
                 onSelect={m.select}
                 onSelectMany={setMany}
+                duplicates={{
+                  minSize,
+                  onMinSize: setMinSize,
+                  running: m.searching,
+                  last: m.searched,
+                  onFind: () => void m.findDuplicates(minSize),
+                  onForget: () => void m.forgetDuplicates(),
+                  onCancel: m.cancelScan,
+                }}
                 basket={m.basket}
                 onToggle={m.toggleBasket}
                 onPick={m.pick}
@@ -226,7 +241,9 @@ export default function App() {
                 onError={m.report}
                 handle={list}
               />
-              {many ? (
+              {many?.row === "copies" ? (
+                <CopiesPanel set={many} held={m.held} basket={m.basket} onPick={m.pick} removal={!summary.elevated} />
+              ) : many ? (
                 <ProjectPanel scan={summary.scan} project={many} basket={m.basket} onPick={m.pick} removal={!summary.elevated} onError={m.report} />
               ) : (
                 <DetailPanel
@@ -259,6 +276,20 @@ export default function App() {
             </p>
           )}
         </main>
+      )}
+      {goal && summary && (
+        <GoalDialog
+          scan={summary.scan}
+          basket={m.basket}
+          held={m.held}
+          onClose={() => setGoal(false)}
+          onReview={(add) => {
+            m.pick(add, true);
+            setGoal(false);
+            setReviewing(true);
+          }}
+          onError={m.report}
+        />
       )}
       {reviewing && summary && (
         <RemovalReview

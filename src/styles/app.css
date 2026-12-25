@@ -402,6 +402,25 @@ input[type="checkbox"] {
   background: var(--surface-2);
 }
 
+.goal-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.goal-form input {
+  width: 120px;
+  height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--ink);
+  border-radius: var(--r-m);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  user-select: text;
+}
+
 /* ---- the removal list ----------------------------------------------------------------- */
 
 .tray {
@@ -1176,6 +1195,12 @@ select:hover {
   box-shadow: inset 3px 0 0 var(--ink);
 }
 
+.ghost:disabled {
+  border-style: dashed;
+  color: var(--ink-2);
+  cursor: not-allowed;
+}
+
 /* An arrow for the sort direction: up for ascending, down for descending. */
 .arrow {
   width: 0;
@@ -1289,6 +1314,10 @@ select:hover {
 
 .pane.projects .cols {
   grid-template-columns: 168px minmax(120px, 1fr) 76px 60px 96px;
+}
+
+.pane.duplicates .cols {
+  grid-template-columns: 168px minmax(120px, 1fr) 60px 84px;
 }
 
 /* A narrower pane drops the columns that say least, a few at a time. The verdict stays. */
@@ -1544,6 +1573,13 @@ code {
   color: var(--ink-2);
 }
 
+.search-note {
+  max-width: 720px;
+  display: grid;
+  justify-items: start;
+  gap: var(--s3);
+}
+
 /* ---- detail panel -------------------------------------------------------------------- */
 
 .detail {
@@ -1620,6 +1656,27 @@ code {
 
 .why h3 {
   margin: 0 0 3px;
+}
+
+.copies li + li {
+  border-top: 1px solid var(--line);
+}
+
+.copies label {
+  min-height: 44px;
+  padding: 10px 0;
+  display: flex;
+  gap: 10px;
+}
+
+.copies input {
+  flex: none;
+}
+
+.copies label > span {
+  min-width: 0;
+  display: grid;
+  overflow-wrap: anywhere;
 }
 
 .inside li {

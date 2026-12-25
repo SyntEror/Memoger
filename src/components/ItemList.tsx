@@ -1,8 +1,9 @@
 import { type KeyboardEvent, type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import * as api from "../api";
 import { formatBytes, formatCount, formatDate } from "../format";
-import { CATEGORY_LABEL, VERDICT_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type NodeKind, type ProjectRow, type Query, type Row, type Scope, type Sort, type Verdict } from "../types";
+import { CATEGORY_LABEL, VERDICT_LABEL, type AgeBand, type Category, type CopiesRow, type Filter, type GroupBy, type ItemRef, type NodeKind, type ProjectRow, type Query, type Row, type Scope, type Sort, type Verdict } from "../types";
 import { GROUP_LABEL, inFixedOrder, ListControls, UNTOUCHED, VIEW_LABEL, type View } from "./ListControls";
+import { DuplicateControls, type DuplicateSearch, DuplicatesNote } from "./Duplicates";
 import { EmptyView } from "./SmartViews";
 import { PickedMark, VerdictMark } from "./VerdictMark";
 import { VirtualList } from "./VirtualList";
@@ -103,8 +104,9 @@ interface Props {
   query: Query;
   setQuery: (query: Query) => void;
   onSelect: (item: ItemRef | null) => void;
-  /** Hears of a selected row that is more than one item: a project. */
-  onSelectMany: (row: ProjectRow | null) => void;
+  /** Hears of a selected row that is more than one item: a project, or a set of copies. */
+  onSelectMany: (row: ProjectRow | CopiesRow | null) => void;
+  duplicates: DuplicateSearch;
   /** The removal list, and adding to it or taking off. */
   basket: number[];
   onToggle: (node: number) => void;
@@ -119,7 +121,7 @@ interface Props {
 /** The ranked list: its controls, the way down into folders and groups, and the rows. */
 export function ItemList(props: Props) {
   const { scan, rootNode, rootLabel, lastAccessRecorded, earlier, notSaved, wholeDrive, query, setQuery } = props;
-  const { onSelect, onSelectMany, basket, onToggle, onPick, removal, onError, handle } = props;
+  const { onSelect, onSelectMany, duplicates, basket, onToggle, onPick, removal, onError, handle } = props;
   const [view, setView] = useState<View>("folders");
   const [groupBy, setGroupBy] = useState<GroupBy>("category");
   const [levels, setLevels] = useState<Level[]>([{ scope: query.scope, label: rootLabel, index: 0 }]);
@@ -178,21 +180,22 @@ export function ItemList(props: Props) {
   const activeItem = activeRow?.row === "item" || activeRow?.row === "grown" ? activeRow : null;
   const activeNode = activeItem?.id ?? null;
   const activeProject = activeRow?.row === "project" ? activeRow : null;
+  const activeMany = activeRow?.row === "copies" ? activeRow : activeProject;
 
   useEffect(() => {
     onSelect(activeNode === null ? null : { scan, node: activeNode });
   }, [activeNode, scan, onSelect]);
 
   useEffect(() => {
-    onSelectMany(activeProject);
+    onSelectMany(activeMany);
     return () => onSelectMany(null);
-  }, [activeProject, onSelectMany]);
+  }, [activeMany, onSelectMany]);
 
   /** Among the topmost Safe items what a row frees leads, and its size stands in the other column. */
   const leadsWithFrees = query.scope.kind === "roots";
   const figures = (row: Row): [lead: number, other: number] => {
     if (row.row === "grown") return [row.gain, 0];
-    if (row.row === "project") return [row.frees, 0];
+    if (row.row === "project" || row.row === "copies") return [row.frees, 0];
     if (row.row === "group") return [row.diskSize, 0];
     return leadsWithFrees ? [row.reclaimable, row.diskSize] : [row.diskSize, row.reclaimable];
   };
@@ -236,13 +239,17 @@ export function ItemList(props: Props) {
     } else if (next === "files") {
       startAt(next, { kind: "files" }, VIEW_LABEL[next]);
     } else {
-      const scope: Scope =
-        next === "grew" ? { kind: "grew", since: earlier[0] ?? 0 } : next === "untouched" ? UNTOUCHED : { kind: "projects", idleDays: null };
+      const scope = {
+        grew: { kind: "grew", since: earlier[0] ?? 0 },
+        untouched: UNTOUCHED,
+        projects: { kind: "projects", idleDays: null },
+        duplicates: { kind: "duplicates" },
+      }[next] as Scope;
       const { category, text } = query.filter;
       startAt(next, scope, VIEW_LABEL[next], {
         sort: "size",
         descending: true,
-        filter: next === "projects" ? { text } : { category, text }, // a project has no one category
+        filter: next === "projects" || next === "duplicates" ? { text } : { category, text }, // those are not by category
       });
     }
   };
@@ -258,7 +265,7 @@ export function ItemList(props: Props) {
       filter = { ...filter, [field]: row.key };
     } else if (row.row === "project") {
       next = { scope: { kind: "projectFolders", project: row.id }, label: row.name, index: 0 };
-    } else if (row.kind === "dir") {
+    } else if (row.row !== "copies" && row.kind === "dir") {
       next = { scope: { kind: "children", parent: row.id }, label: row.name, index: 0 };
     } else {
       return; // a file has nothing inside, and a link is never followed
@@ -408,6 +415,19 @@ export function ItemList(props: Props) {
         </div>
       );
     }
+    if (row.row === "copies") {
+      return (
+        <div key={index} {...common}>
+          {size}
+          <span className="cell-name">
+            <Icon kind="file" />
+            <span className="name">{row.copies[0]?.info.name}</span>
+          </span>
+          <span className="cell-count">{formatCount(row.copies.filter((copy) => !copy.gone).length)}</span>
+          <span className="fig cell-free">{formatBytes(row.size)}</span>
+        </div>
+      );
+    }
     if (row.row === "grown") {
       return (
         <div key={index} {...common}>
@@ -467,7 +487,7 @@ export function ItemList(props: Props) {
     );
   };
 
-  const ownColumns = ["groups", "grew", "projects"].includes(query.scope.kind);
+  const ownColumns = ["groups", "grew", "projects", "duplicates"].includes(query.scope.kind);
   return (
     <section
       className={["pane", !lastAccessRecorded && "no-opened", ownColumns && `own ${query.scope.kind}`].filter(Boolean).join(" ")}
@@ -478,6 +498,7 @@ export function ItemList(props: Props) {
         top={levels[0].scope}
         onTop={(scope) => startAt(view, scope, VIEW_LABEL[view])}
         earlier={earlier}
+        duplicateControls={<DuplicateControls search={duplicates} found={total > 0} />}
         groupBy={groupBy}
         query={query}
         lastAccessRecorded={lastAccessRecorded}
@@ -518,7 +539,7 @@ export function ItemList(props: Props) {
 
       <div className="cols head" aria-hidden="true">
         <span className="label">
-          {query.scope.kind === "grew" ? "Grew by" : leadsWithFrees || query.scope.kind === "projects" ? "Frees" : "Size on disk"}
+          {query.scope.kind === "duplicates" ? "Frees up to" : query.scope.kind === "grew" ? "Grew by" : leadsWithFrees || query.scope.kind === "projects" ? "Frees" : "Size on disk"}
         </span>
         <span className="label">{query.scope.kind === "projects" ? "Project" : "Name"}</span>
         {query.scope.kind === "grew" && (
@@ -533,6 +554,12 @@ export function ItemList(props: Props) {
             <span className="label cell-free">Size on disk</span>
             <span className="label cell-free">Folders</span>
             <span className="label">Last worked on</span>
+          </>
+        )}
+        {query.scope.kind === "duplicates" && (
+          <>
+            <span className="label cell-free">Copies</span>
+            <span className="label cell-free">Each</span>
           </>
         )}
         {!ownColumns && (
@@ -562,7 +589,8 @@ export function ItemList(props: Props) {
         reveal={active}
         resetKey={book}
       />
-      {book.answered && total === 0 && (
+      {query.scope.kind === "duplicates" && <DuplicatesNote search={duplicates} found={total > 0} filtered={Boolean(query.filter.text)} />}
+      {book.answered && total === 0 && query.scope.kind !== "duplicates" && (
         <EmptyView scope={query.scope} filtered={Boolean(query.filter.text || query.filter.category)} wholeDrive={wholeDrive} />
       )}
       {query.scope.kind === "grew" && notSaved && (

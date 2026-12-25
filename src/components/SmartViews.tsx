@@ -10,6 +10,7 @@ const ABOUT: Record<SmartView, string> = {
   grew: "Folders that gained since an earlier scan",
   untouched: "Big things nothing new was put in",
   projects: "What each project can rebuild",
+  duplicates: "Files with the same contents",
 };
 
 /**

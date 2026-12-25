@@ -4,7 +4,7 @@ import { VERDICT_LABEL, type Filter, type GroupBy, type Query, type Scope, type 
 import { SmartViews } from "./SmartViews";
 
 const PLAIN = ["folders", "files", "grouped"] as const;
-export const SMART = ["biggest", "safe", "grew", "untouched", "projects"] as const;
+export const SMART = ["biggest", "safe", "grew", "untouched", "projects", "duplicates"] as const;
 export type SmartView = (typeof SMART)[number];
 export type View = (typeof PLAIN)[number] | SmartView;
 export const isSmart = (view: View): view is SmartView => (SMART as readonly View[]).includes(view);
@@ -18,6 +18,7 @@ export const VIEW_LABEL: Record<View, string> = {
   grew: "What grew",
   untouched: "Large and untouched",
   projects: "Project leftovers",
+  duplicates: "Duplicates",
 };
 
 export const GROUP_LABEL: Record<GroupBy, string> = {
@@ -72,10 +73,10 @@ const UNTOUCHED_DAYS: [label: string, days: number][] = [
 export const UNTOUCHED: Scope = { kind: "untouched", minSize: GB, days: 365 };
 
 /** These lists come in one order, largest first, whatever is asked for. */
-export const inFixedOrder = (scope: Scope) => scope.kind === "grew" || scope.kind === "projects";
+export const inFixedOrder = (scope: Scope) => ["grew", "projects", "duplicates"].includes(scope.kind);
 
 /** A drop-down with its label in small capitals before it. */
-function Pick({ label, name = label, value, choices, onPick }: { label: string; name?: string; value: number; choices: [label: string, value: number][]; onPick: (value: number) => void }) {
+export function Pick({ label, name = label, value, choices, onPick }: { label: string; name?: string; value: number; choices: [label: string, value: number][]; onPick: (value: number) => void }) {
   return (
     <label className="field">
       <span className="label" aria-hidden="true">{label}</span>
@@ -97,6 +98,7 @@ interface Props {
   onTop: (scope: Scope) => void;
   /** The saved scans there are to compare with, newest first. */
   earlier: number[];
+  duplicateControls: ReactNode;
   groupBy: GroupBy;
   query: Query;
   lastAccessRecorded: boolean;
@@ -109,7 +111,7 @@ interface Props {
 }
 
 export function ListControls(props: Props) {
-  const { view, top, onTop, earlier, groupBy, query, lastAccessRecorded, onView, onGroupBy, onSort, onFilter, children } = props;
+  const { view, top, onTop, earlier, duplicateControls, groupBy, query, lastAccessRecorded, onView, onGroupBy, onSort, onFilter, children } = props;
   const { filter } = query;
   const [text, setText] = useState(filter.text ?? "");
   const [age, setAge] = useState("");
@@ -164,6 +166,8 @@ export function ListControls(props: Props) {
           </button>
         )}
 
+        {view === "duplicates" && duplicateControls}
+
         {view === "grouped" && (
           <label className="field">
             <span className="label" aria-hidden="true">Group</span>
@@ -196,7 +200,7 @@ export function ListControls(props: Props) {
           </>
         )}
 
-        {!["grew", "untouched", "projects"].includes(view) && (
+        {!["grew", "untouched", "projects", "duplicates"].includes(view) && (
           <>
             <label className="field">
               <select

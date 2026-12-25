@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "./api";
-import type { AppError, Drive, HeldList, HeldRef, ItemRef, Query, RemovalResult, ScanProgress, ScanRoot, Summary } from "./types";
+import type { AppError, Drive, DuplicateProgress, DuplicatesFound, HeldList, HeldRef, ItemRef, Query, RemovalResult, ScanProgress, ScanRoot, Summary } from "./types";
 
 const PAGE = 200;
 
@@ -16,13 +16,13 @@ export function errorText(error: unknown): string {
     case "staleScan":
       return "That list was from an earlier scan, so it has been reloaded.";
     case "scanRunning":
-      return "A scan is already running. Wait for it to finish, or cancel it.";
+      return "A scan or a search for duplicates is running. Wait for it to finish, or cancel it.";
     case "notFound":
       return "That item is not in this scan any more. Scan again to refresh the list.";
     case "notAFolder":
       return "Only a folder can be scanned on its own.";
     case "elevated":
-      return "Removal is off while Memoger runs as administrator.";
+      return "Memoger only looks while it runs as administrator: it moves, puts back and deletes nothing.";
     case "io":
       return `Windows refused that: ${(e as { message: string }).message}`;
     default:
@@ -102,10 +102,15 @@ export function useMemoger() {
   /** What interrupted runs were settled as. The Rust side tells it once, so it is kept until dismissed. */
   const [settled, setSettled] = useState<HeldList["settled"]>([]);
 
+  /** How far the search for duplicates is, while one runs, and how the last one of this scan ended. */
+  const [searching, setSearching] = useState<DuplicateProgress | null>(null);
+  const [searched, setSearched] = useState<(DuplicatesFound & { minSize: number }) | null>(null);
+
   /** Loads the current scan and puts the list back at its top. */
   const reload = useCallback(async () => {
     select(null);
     setBasket([]); // its ids belong to the scan that was loaded
+    setSearched(null);
     try {
       const loaded = await api.getSummary();
       setSummary(loaded);
@@ -218,6 +223,42 @@ export function useMemoger() {
     [reload, report],
   );
 
+  /** The list of duplicates, if it is on screen, read again. */
+  const rereadDuplicates = useCallback(
+    () => setQuery((now) => (now.scope.kind === "duplicates" ? { ...now, offset: 0 } : now)),
+    [],
+  );
+
+  const findDuplicates = useCallback(
+    async (minSize: number) => {
+      if (scan === undefined) return;
+      setError(null);
+      setSearching({ files: 0, ofFiles: 0, bytes: 0, ofBytes: 0 });
+      try {
+        // A last word of progress may come after the answer.
+        const found = await api.findDuplicates(scan, minSize, (progress) => setSearching((now) => now && progress));
+        setSearched({ ...found, minSize });
+        rereadDuplicates();
+      } catch (error) {
+        report(error);
+      }
+      setSearching(null);
+    },
+    [scan, report, rereadDuplicates],
+  );
+
+  const forgetDuplicates = useCallback(async () => {
+    if (scan === undefined) return;
+    try {
+      await api.forgetDuplicates(scan);
+      setSearched(null);
+      rereadDuplicates();
+      setBasket((now) => [...now]); // what the list frees may be more now
+    } catch (error) {
+      report(error);
+    }
+  }, [scan, report, rereadDuplicates]);
+
   const cancelScan = useCallback(() => {
     api.cancelScan().catch(report);
   }, [report]);
@@ -254,6 +295,10 @@ export function useMemoger() {
     left,
     startScan,
     cancelScan,
+    searching,
+    searched,
+    findDuplicates,
+    forgetDuplicates,
     report,
     dismissError: useCallback(() => setError(null), []),
   };

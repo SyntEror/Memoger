@@ -4,7 +4,10 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   Drive,
+  DuplicateProgress,
+  DuplicatesFound,
   EmptyResult,
+  GoalPlan,
   HeldList,
   HeldRef,
   ItemDetail,
@@ -49,6 +52,16 @@ export const restoreItems = (items: HeldRef[]) => invoke<RestoreResult[]>("resto
 /** Deletes for good. */
 export const emptyHolding = (items: HeldRef[]) => invoke<EmptyResult[]>("empty_holding", { items });
 export const openPlace = (place: Place) => invoke<void>("open_place", { place });
+
+/** Reads files, so it takes a while. `cancelScan` stops it. What it finds is the `duplicates` list. */
+export function findDuplicates(scan: number, minSize: number, onProgress: (progress: DuplicateProgress) => void): Promise<DuplicatesFound> {
+  const channel = new Channel<DuplicateProgress>();
+  channel.onmessage = onProgress;
+  return invoke<DuplicatesFound>("find_duplicates", { scan, minSize, onProgress: channel });
+}
+export const forgetDuplicates = (scan: number) => invoke<void>("forget_duplicates", { scan });
+/** What to add to the removal list `nodes` so that it frees `bytes`. Changes nothing. */
+export const planGoal = (scan: number, nodes: number[], bytes: number) => invoke<GoalPlan>("plan_goal", { scan, nodes, bytes });
 
 // The window's own bar. Each of these is allowed by name in src-tauri/capabilities/default.json,
 // and dragging the bar is Tauri's `data-tauri-drag-region`, which needs `allow-start-dragging`.

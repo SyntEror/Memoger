@@ -231,7 +231,9 @@ export type Scope =
   | { kind: "projects"; idleDays: number | null }
   | { kind: "projectFolders"; project: number }
   /** The folders that gained since the saved scan of that time, largest gain first. */
-  | { kind: "grew"; since: number };
+  | { kind: "grew"; since: number }
+  /** What the last search for duplicates found. */
+  | { kind: "duplicates" };
 
 export interface Filter {
   category?: Category | null;
@@ -271,10 +273,67 @@ export interface ProjectRow {
   lastWorkedMs: number | null;
 }
 
+/** One file, with every name it has. */
+export interface CopyRow {
+  info: NodeInfo;
+  /** Of its first name, like `inside`. */
+  path: string;
+  nodes: number[];
+  /** The folders around it: with one of them on the removal list, this copy goes too. */
+  inside: number[];
+  /** In the holding area now. */
+  gone: boolean;
+}
+
+/** Files with exactly the same contents. */
+export interface CopiesRow {
+  row: "copies";
+  /** Of each. */
+  size: number;
+  /** What keeping one copy gives back at most. */
+  frees: number;
+  copies: CopyRow[];
+}
+
+export interface DuplicateProgress {
+  /** Files whose ends were compared; then, once `ofBytes` is not zero, those read whole. */
+  files: number;
+  ofFiles: number;
+  bytes: number;
+  ofBytes: number;
+}
+
+export interface DuplicatesFound {
+  sets: number;
+  /** Files that could not be compared. */
+  unread: number;
+  /** Files whose "last opened" date Windows may have moved. */
+  datesMayMove: number;
+}
+
+export interface PlannedItem {
+  info: NodeInfo;
+  path: string;
+}
+
+/** Which items would free a given amount. */
+export interface GoalPlan {
+  add: PlannedItem[];
+  /** What the removal list frees as it is, and with `add`. */
+  listed: number;
+  total: number;
+  short: number;
+  /** Packages shared between projects: what adding all of these frees on top. */
+  shared: { nodes: number[]; frees: number } | null;
+  /** To look at when there is a shortfall. Never added by the app. */
+  review: PlannedItem[];
+}
+
 export type Row =
   | ({ row: "item" } & NodeInfo)
   | GrownRow
   | ProjectRow
+  | CopiesRow
   | { row: "group"; key: string; label: string; diskSize: number; count: number };
 
 export interface Page {

@@ -134,7 +134,7 @@ it("shows an error inline, not in a dialog", async () => {
   render(<App />);
   await userEvent.click(await screen.findByRole("button", { name: "Scan C:" }));
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toMatch(/already running/i);
+  expect(alert.textContent).toMatch(/is running/i);
   expect(screen.queryByRole("dialog")).toBeNull();
   screen.getByRole("button", { name: "Scan C:" }); // the screen is usable again
 });
