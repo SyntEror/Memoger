@@ -1599,6 +1599,7 @@ code {
 }
 
 .search-note {
+  align-content: start;
   max-width: 720px;
   display: grid;
   justify-items: start;
