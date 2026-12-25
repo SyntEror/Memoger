@@ -79,6 +79,7 @@ fn the_interface_can_call_exactly_these_commands() {
             "commands::find_duplicates",
             "commands::forget_duplicates",
             "commands::plan_goal",
+            "commands::look_as_administrator",
         ]
     );
 }
@@ -87,9 +88,10 @@ fn the_interface_can_call_exactly_these_commands() {
 fn commands_take_ids_never_paths() {
     let source = include_str!("../src/commands.rs");
     let commands: Vec<&str> = source.split("#[tauri::command").skip(1).collect();
-    assert_eq!(commands.len(), 16);
+    assert_eq!(commands.len(), 17);
     for command in commands {
         let parameters = command.split_once("fn ").unwrap().1.split_once(") ").unwrap().0;
+        let parameters = parameters.split_once('(').unwrap().1; // not the command's own name
         for banned in ["String", "str", "Path"] {
             assert!(!parameters.contains(banned), "{parameters}");
         }

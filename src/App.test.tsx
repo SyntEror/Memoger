@@ -56,7 +56,7 @@ beforeEach(() => {
   mocked.getSummary.mockRejectedValue({ kind: "noScan" });
   mocked.queryRows.mockResolvedValue({ total: 0, rows: [] });
   mocked.cancelScan.mockResolvedValue(undefined);
-  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [] });
+  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [], elevated: false });
   mocked.isWindowMaximized.mockResolvedValue(false);
   mocked.appVersion.mockResolvedValue("0.1.0");
 });
@@ -217,4 +217,33 @@ it("keeps the web view's own right-click menu off the title bar", () => {
   render(<App />);
   const bar = screen.getByRole("menubar").closest("header") as HTMLElement;
   expect(fireEvent.contextMenu(bar)).toBe(false); // false: the default was prevented
+});
+
+it("offers to look as administrator, and declining leaves everything as it was", async () => {
+  mocked.getSummary.mockResolvedValue(summary());
+  mocked.lookAsAdministrator.mockResolvedValue(false);
+  render(<App />);
+  await screen.findByRole("group", { name: "Used space check" });
+  expect(screen.queryByRole("note")).toBeNull();
+  await userEvent.click(within(await openMenu("File")).getByRole("menuitem", { name: "Look as administrator…" }));
+  expect(mocked.lookAsAdministrator).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("alert")).toBeNull();
+  screen.getByRole("group", { name: "Used space check" });
+  expect(mocked.closeWindow).not.toHaveBeenCalled();
+});
+
+it("does not offer it during a scan", async () => {
+  mocked.startScan.mockReturnValue(new Promise(() => {}));
+  render(<App />);
+  await userEvent.click(await screen.findByRole("button", { name: "Scan C:" }));
+  const entry = within(await openMenu("File")).getByRole("menuitem", { name: "Look as administrator…" });
+  expect(entry.getAttribute("aria-disabled")).toBe("true");
+});
+
+it("as administrator says it is look-only from the start, and does not offer it again", async () => {
+  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [], elevated: true });
+  render(<App />);
+  expect((await screen.findByRole("note")).textContent).toMatch(/Look only/);
+  const entry = within(await openMenu("File")).getByRole("menuitem", { name: "Look as administrator…" });
+  expect(entry.getAttribute("aria-disabled")).toBe("true");
 });

@@ -1,5 +1,6 @@
 //! Reads one directory listing straight from Windows, and the few other things the standard
-//! library cannot do: a rename that never replaces, and a folder private to one account.
+//! library cannot do: a rename that never replaces, a folder private to one account, and
+//! starting this program again as administrator.
 //!
 //! This is the only file in the crate with `unsafe`. It opens the directory once and takes
 //! size on disk, dates and the file id of every entry from the listing itself, so files are
@@ -17,7 +18,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, NO_ERROR,
+    CloseHandle, ERROR_CANCELLED, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, NO_ERROR,
     SYSTEMTIME,
 };
 use windows::Win32::Security::Authorization::{
@@ -38,9 +39,12 @@ use windows::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SetFileTime,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 /// One entry of a directory listing, as Windows reports it.
 #[derive(Debug, Clone)]
@@ -271,6 +275,35 @@ fn token(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
 pub fn is_elevated() -> bool {
     // SAFETY: Windows filled the aligned buffer with a TOKEN_ELEVATION.
     token(TokenElevation).is_ok_and(|buf| unsafe { (*buf.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0 })
+}
+
+/// Starts this program again as administrator, through Windows' own permission prompt, and waits
+/// for the answer. `false` when it was declined.
+pub fn start_as_administrator() -> io::Result<bool> {
+    let program = HSTRING::from(std::env::current_exe()?.as_os_str());
+    let mut ask = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC, // this thread may be gone right after
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(program.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the shell wants COM on the calling thread, and it is let go exactly when it was
+    // taken. `ask` and the text it points to outlive the call.
+    let started = unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let started = ShellExecuteExW(&mut ask).map_err(win32);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        started
+    };
+    match started {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// The current account's id. It points into the buffer, so the buffer has to outlive it.

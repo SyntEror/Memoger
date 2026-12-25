@@ -63,6 +63,9 @@ export const forgetDuplicates = (scan: number) => invoke<void>("forget_duplicate
 /** What to add to the removal list `nodes` so that it frees `bytes`. Changes nothing. */
 export const planGoal = (scan: number, nodes: number[], bytes: number) => invoke<GoalPlan>("plan_goal", { scan, nodes, bytes });
 
+/** Asks Windows to start Memoger again as administrator. This window closes if the owner agrees; `false` if not. */
+export const lookAsAdministrator = () => invoke<boolean>("look_as_administrator");
+
 // The window's own bar. Each of these is allowed by name in src-tauri/capabilities/default.json,
 // and dragging the bar is Tauri's `data-tauri-drag-region`, which needs `allow-start-dragging`.
 export const minimizeWindow = () => getCurrentWindow().minimize();

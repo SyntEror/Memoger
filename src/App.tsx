@@ -39,6 +39,8 @@ export default function App() {
   const m = useMemoger();
   const { picture, summary, scanning } = m;
   const busy = scanning || m.searching !== null;
+  /** As administrator Memoger only looks. Known from the start, before there is a scan. */
+  const elevated = m.held?.elevated || summary?.elevated || false;
   const list = useRef<ListHandle>(null);
   /** The selected row, when it stands for more than one item. */
   const [many, setMany] = useState<ProjectRow | CopiesRow | null>(null);
@@ -106,6 +108,11 @@ export default function App() {
             onSelect: () => selected && void api.openInExplorer(selected).catch(m.report),
           },
           { separator: true },
+          {
+            label: "Look as administrator…",
+            disabled: busy || elevated,
+            onSelect: () => void api.lookAsAdministrator().catch(m.report),
+          },
           { label: "Exit", shortcut: "Alt+F4", onSelect: () => void api.closeWindow() },
         ],
       },
@@ -135,7 +142,7 @@ export default function App() {
             onSelect: () => selected && m.toggleBasket(selected.node),
           },
           { separator: true },
-          { label: "Free up space…", disabled: scanning || !summary || summary.elevated, onSelect: () => setGoal(true) },
+          { label: "Free up space…", disabled: scanning || !summary || elevated, onSelect: () => setGoal(true) },
           { label: "Review and remove…", disabled: !m.basket.length, onSelect: () => setReviewing(true) },
           { label: "Clear removal list", disabled: !m.basket.length, onSelect: m.clearBasket },
           { separator: true },
@@ -174,8 +181,14 @@ export default function App() {
   };
 
   return (
-    <div className="window">
+    <div className={elevated ? "window elevated" : "window"}>
       <TitleBar menus={menus} />
+      {elevated && (
+        <p className="look-only" role="note">
+          <b>Look only.</b> Memoger runs as administrator, so it can see more folders but moves, puts back and deletes nothing. To
+          remove things, close it and start it the usual way.
+        </p>
+      )}
       {/* Only hidden behind the holding area, so the list keeps its place. */}
       <main className="app" hidden={holding}>
         <TopStrip
@@ -237,21 +250,21 @@ export default function App() {
                 basket={m.basket}
                 onToggle={m.toggleBasket}
                 onPick={m.pick}
-                removal={!summary.elevated}
+                removal={!elevated}
                 onError={m.report}
                 handle={list}
               />
               {many?.row === "copies" ? (
-                <CopiesPanel set={many} held={m.held} basket={m.basket} onPick={m.pick} removal={!summary.elevated} />
+                <CopiesPanel set={many} held={m.held} basket={m.basket} onPick={m.pick} removal={!elevated} />
               ) : many ? (
-                <ProjectPanel scan={summary.scan} project={many} basket={m.basket} onPick={m.pick} removal={!summary.elevated} onError={m.report} />
+                <ProjectPanel scan={summary.scan} project={many} basket={m.basket} onPick={m.pick} removal={!elevated} onError={m.report} />
               ) : (
                 <DetailPanel
                   selected={m.selected}
                   lastAccessRecorded={summary.lastAccessRecorded}
                   basket={m.basket}
                   onToggle={m.toggleBasket}
-                  removal={!summary.elevated}
+                  removal={!elevated}
                   onScanFolder={(item) => scan({ kind: "folder", item })}
                   onError={m.report}
                 />

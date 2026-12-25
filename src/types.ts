@@ -197,6 +197,8 @@ export interface HeldList {
   frees: number;
   /** What an interrupted run had left, and how it was settled just now. */
   settled: { id: number; name: string; what: SettledAs }[];
+  /** Memoger runs as administrator, so it only looks. */
+  elevated: boolean;
   /** Holding folders that could not be opened, each with why. */
   unusable: string[];
 }

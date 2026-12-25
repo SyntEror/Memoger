@@ -1,4 +1,4 @@
-//! The sixteen things the interface can ask for. Each forwards to `ops`.
+//! The seventeen things the interface can ask for. Each forwards to `ops`.
 
 use std::sync::Arc;
 
@@ -129,4 +129,20 @@ pub fn forget_duplicates(state: App<'_>, scan: u32) -> Result<(), AppError> {
 #[tauri::command(async)]
 pub fn plan_goal(state: App<'_>, scan: u32, nodes: Vec<u32>, bytes: u64) -> Result<GoalPlan, AppError> {
     ops::plan_goal(&state, scan, nodes, bytes)
+}
+
+/// Asks Windows to start the app again as administrator, and closes this window if the owner
+/// agreed. `false` when they declined.
+#[tauri::command]
+pub async fn look_as_administrator(app: tauri::AppHandle, state: App<'_>) -> Result<bool, AppError> {
+    let state = state.inner().clone();
+    let agreed = tauri::async_runtime::spawn_blocking(move || {
+        ops::look_as_administrator(&state, memoger_core::winfs::start_as_administrator)
+    })
+    .await
+    .map_err(|error| AppError::Io { message: error.to_string() })??;
+    if agreed {
+        app.exit(0);
+    }
+    Ok(agreed)
 }

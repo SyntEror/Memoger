@@ -46,7 +46,7 @@ const next = entry(2, ".next", 200);
 
 function heldIs(items: HeldList["items"], part: Partial<HeldList> = {}) {
   const frees = items.reduce((sum, { item }) => sum + item.frees, 0);
-  mocked.listHeld.mockResolvedValue({ items, size: frees, frees, settled: [], unusable: [], ...part });
+  mocked.listHeld.mockResolvedValue({ items, size: frees, frees, settled: [], unusable: [], elevated: false, ...part });
 }
 
 beforeEach(() => {
@@ -227,4 +227,13 @@ it("closes and leaves the list as it was", async () => {
   expect(screen.queryByRole("region", { name: "Holding area" })).toBeNull();
   screen.getByRole("listbox");
   expect(mocked.queryRows.mock.calls.length).toBe(asked);
+});
+
+it("as administrator nothing held can be put back or deleted", async () => {
+  heldIs([target], { elevated: true });
+  await openHolding();
+  await userEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+  for (const name of [/^Put back/, /^Delete .* for good/]) {
+    expect(screen.getByRole<HTMLButtonElement>("button", { name }).disabled).toBe(true);
+  }
 });

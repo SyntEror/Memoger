@@ -264,6 +264,21 @@ pub fn find_duplicates(
     Ok(answer)
 }
 
+/// Starts the app again as administrator with `start`, which asks Windows and says whether the
+/// owner agreed. On `true` this window is to close. Nothing that reads or changes the drive runs
+/// meanwhile, so nothing is cut off by the closing.
+pub fn look_as_administrator(state: &AppState, start: impl FnOnce() -> std::io::Result<bool>) -> Result<bool, AppError> {
+    if state.elevated {
+        return Err(AppError::Elevated);
+    }
+    if state.scanning.swap(true, Ordering::SeqCst) {
+        return Err(AppError::ScanRunning);
+    }
+    let _running = Running(&state.scanning);
+    let _holding = state.lock_holding();
+    start().map_err(|error| AppError::Io { message: error.to_string() })
+}
+
 /// Drops what the searches found, and with it the rule that the last copy stays.
 pub fn forget_duplicates(state: &AppState, scan: u32) -> Result<(), AppError> {
     current(&mut state.lock(), scan)?.engine.set_duplicates(None);
@@ -319,7 +334,7 @@ pub fn remove_items(
 /// Everything held, on every drive. Creates nothing, and as administrator settles nothing.
 pub fn list_held(state: &AppState) -> HeldList {
     let _holding = state.lock_holding();
-    let mut list = HeldList::default();
+    let mut list = HeldList { elevated: state.elevated, ..HeldList::default() };
     for drive in state.holding_drives() {
         let Some(holding) = state.holding_on(drive) else { continue };
         let opened = if state.elevated { holding.look().map(|items| (items, Vec::new())) } else { holding.open(now_ms()) };
@@ -997,6 +1012,30 @@ mod tests {
         assert!(listed.load(Ordering::SeqCst) > 0);
         assert!(sets(&r).is_empty());
         assert!(!r.state.scanning.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn looking_as_administrator_waits_for_nothing_to_run_and_declining_changes_nothing() {
+        let mut r = real();
+        let state = &r.state;
+        // The question is only asked while nothing else can start.
+        let asked = look_as_administrator(state, || {
+            assert!(matches!(remove_items(state, r.scan, vec![1], &mut |_| ()), Err(AppError::ScanRunning)));
+            Ok(false)
+        });
+        assert!(!asked.unwrap());
+        assert!(!state.scanning.load(Ordering::SeqCst));
+        assert_eq!(get_summary(state).unwrap().scan, r.scan);
+        assert!(look_as_administrator(state, || Ok(true)).unwrap());
+        assert!(matches!(look_as_administrator(state, || Err(std::io::Error::other("no"))), Err(AppError::Io { .. })));
+
+        let never = || -> std::io::Result<bool> { panic!("asked") };
+        state.scanning.store(true, Ordering::SeqCst);
+        assert!(matches!(look_as_administrator(state, never), Err(AppError::ScanRunning)));
+        state.scanning.store(false, Ordering::SeqCst);
+        r.state.elevated = true;
+        assert!(matches!(look_as_administrator(&r.state, never), Err(AppError::Elevated)));
+        assert!(list_held(&r.state).elevated);
     }
 
     #[test]

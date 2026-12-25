@@ -166,6 +166,8 @@ pub struct HeldList {
     pub settled: Vec<Settled>,
     /// Holding folders that could not be opened, each with why: what they hold is not listed.
     pub unusable: Vec<String>,
+    /// The app runs as administrator: it only looks.
+    pub elevated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

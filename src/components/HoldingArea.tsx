@@ -86,10 +86,10 @@ export function HoldingArea({ held, notes, onClose, onChanged, onError }: Props)
           </p>
         </div>
         <div className="actions">
-          <button type="button" className="button" disabled={busy || !chosen.length} onClick={() => void act(api.restoreItems, "was not put back.")}>
+          <button type="button" className="button" disabled={busy || !chosen.length || held?.elevated} onClick={() => void act(api.restoreItems, "was not put back.")}>
             Put back {chosen.length > 0 && countOf(chosen.length, "item")}
           </button>
-          <button type="button" className="button danger" disabled={busy || !chosen.length} onClick={() => setAsking(true)}>
+          <button type="button" className="button danger" disabled={busy || !chosen.length || held?.elevated} onClick={() => setAsking(true)}>
             Delete {chosen.length > 0 && countOf(chosen.length, "item")} for good…
           </button>
           <button type="button" className="button secondary" aria-label="Close holding area" onClick={onClose}>

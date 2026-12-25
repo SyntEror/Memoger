@@ -8,13 +8,26 @@ use std::sync::Arc;
 use tauri::Manager;
 
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    let elevated = memoger_core::winfs::is_elevated();
+    if elevated {
+        // Made below instead, with a data folder of its own.
+        context.config_mut().app.windows[0].create = false;
+    }
     tauri::Builder::default()
         // Registered for Rust-side use only ("Open in File Explorer"). The webview gets no permission for it.
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             // Without a data folder nothing is saved; the app works all the same.
             let scans = app.path().app_local_data_dir().ok().map(|data| data.join("scans"));
             app.manage(Arc::new(state::AppState::saving_in(scans)));
+            if elevated {
+                // The window that asked for this one may still be closing, and Windows does not let
+                // a web view share its data folder with one that has other rights.
+                let window = app.config().app.windows[0].clone();
+                let data = app.path().app_local_data_dir()?.join("administrator");
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &window)?.data_directory(data).build()?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -34,7 +47,8 @@ pub fn run() {
             commands::find_duplicates,
             commands::forget_duplicates,
             commands::plan_goal,
+            commands::look_as_administrator,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Memoger");
 }

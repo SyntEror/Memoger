@@ -89,7 +89,7 @@ beforeEach(() => {
   mocked.getItem.mockImplementation(async ({ node }) => ({ ...line(node), categoryBytes: new Array(13).fill(0) }));
   mocked.isWindowMaximized.mockResolvedValue(false);
   mocked.startScan.mockResolvedValue(2);
-  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [] });
+  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [], elevated: false });
   reviewIs({ safe: [line(1)] });
 });
 

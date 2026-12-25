@@ -76,7 +76,7 @@ beforeEach(() => {
     return { total: rows.length, rows };
   });
   mocked.reviewRemoval.mockResolvedValue({ safe: [], review: [], refused: [], frees: 0, holding: "C:\\Memoger Holding" });
-  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [] });
+  mocked.listHeld.mockResolvedValue({ items: [], size: 0, frees: 0, settled: [], unusable: [], elevated: false });
   mocked.isWindowMaximized.mockResolvedValue(false);
   mocked.forgetDuplicates.mockResolvedValue(undefined);
   mocked.cancelScan.mockResolvedValue(undefined);
@@ -183,7 +183,7 @@ it("says when space comes back and what waits, and forgets when asked", async ()
     size: GB,
     frees: 3 * GB,
     settled: [],
-    unusable: [],
+    unusable: [], elevated: false,
   });
   await find(copy(1, "a.mov"), copy(2, "b.mov"));
   screen.getByText(/Space comes back only when you delete things in the holding area for good/);

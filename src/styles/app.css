@@ -90,6 +90,16 @@ button {
   grid-template-rows: auto minmax(0, 1fr);
 }
 
+.window.elevated {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.look-only {
+  padding: var(--s2) var(--s4);
+  background: var(--ink);
+  color: var(--surface);
+}
+
 /* ---- the window's own bar ------------------------------------------------------------ */
 
 /* The height of a Windows 11 title bar, and its 46px buttons. The bar is part of the frame. */
