@@ -238,6 +238,11 @@ export function useMemoger() {
       (node: number) => setBasket((now) => (now.includes(node) ? now.filter((n) => n !== node) : [...now, node])),
       [],
     ),
+    pick: useCallback(
+      (nodes: number[], on: boolean) =>
+        setBasket((now) => [...now.filter((node) => !nodes.includes(node)), ...(on ? nodes : [])]),
+      [],
+    ),
     clearBasket: useCallback(() => setBasket([]), []),
     basketFrees,
     moved,

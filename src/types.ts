@@ -123,6 +123,10 @@ export interface Summary {
   unreadable: string[];
   driveTotal: number;
   driveFree: number;
+  /** When each saved scan this one can be compared with was made, newest first. */
+  earlier: number[];
+  /** Why this whole-drive scan could not be saved for a later comparison. */
+  notSaved: string | null;
   lastAccessRecorded: boolean;
   /** Something was moved, put back or deleted for good since this scan. */
   stale: boolean;
@@ -220,7 +224,14 @@ export type Scope =
   | { kind: "files" }
   | { kind: "groups"; by: GroupBy }
   /** The topmost items of one verdict. Only category, owner and text narrow it. */
-  | { kind: "roots"; verdict: Verdict };
+  | { kind: "roots"; verdict: Verdict }
+  /** The topmost items of at least `minSize` bytes that nothing new was put in for `days`. */
+  | { kind: "untouched"; minSize: number; days: number }
+  /** What each project can rebuild; with `idleDays`, only projects not worked on for that long. */
+  | { kind: "projects"; idleDays: number | null }
+  | { kind: "projectFolders"; project: number }
+  /** The folders that gained since the saved scan of that time, largest gain first. */
+  | { kind: "grew"; since: number };
 
 export interface Filter {
   category?: Category | null;
@@ -244,8 +255,26 @@ export interface Query {
   limit: number;
 }
 
+/** `then` is null when it was not there, or was too small to be saved. */
+export type GrownRow = { row: "grown"; path: string; then: number | null; gain: number } & NodeInfo;
+
+export interface ProjectRow {
+  row: "project";
+  /** The project's own folder. */
+  id: number;
+  name: string;
+  path: string;
+  /** What it can rebuild. */
+  folders: number[];
+  size: number;
+  frees: number;
+  lastWorkedMs: number | null;
+}
+
 export type Row =
   | ({ row: "item" } & NodeInfo)
+  | GrownRow
+  | ProjectRow
   | { row: "group"; key: string; label: string; diskSize: number; count: number };
 
 export interface Page {

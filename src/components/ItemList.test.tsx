@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as api from "../api";
 import App from "../App";
-import type { Explanation, NodeInfo, Query, Row, Summary } from "../types";
+import type { Explanation, NodeInfo, ProjectRow, Query, Row, Summary } from "../types";
 
 vi.mock("../api");
 const mocked = vi.mocked(api);
@@ -19,6 +19,8 @@ function summary(part: Partial<Summary> = {}): Summary {
     unreadable: [],
     driveTotal: 2000,
     driveFree: 1000,
+    earlier: [],
+    notSaved: null,
     lastAccessRecorded: true,
     stale: false,
     elevated: false,
@@ -93,6 +95,10 @@ const lastQuery = () => mocked.queryRows.mock.lastCall?.[1] as Query;
 // The controls' drop-downs have options too; these are the list's own rows.
 const rows = () => within(screen.getByRole("listbox")).getAllByRole("option");
 const selectedName = () => within(screen.getByRole("listbox")).getByRole("option", { selected: true }).textContent;
+
+/** An entry of the "Smart views" drop-down. The test environment cannot open one, so it stays hidden here. */
+const smart = (name: string) =>
+  within(document.getElementById("smart-views")!).getByText(name).closest("button")!;
 
 beforeEach(() => {
   mocked.listDrives.mockResolvedValue([{ letter: "C", label: "Local Disk", total: 2000, free: 1000 }]);
@@ -209,7 +215,7 @@ it("a filter that folders cannot answer switches to all files", async () => {
   expect(lastQuery().filter.minSize).toBe(1024 ** 3);
   expect(screen.getByRole("button", { name: "All files" }).getAttribute("aria-pressed")).toBe("true");
 
-  await userEvent.click(screen.getByRole("button", { name: "Biggest files" }));
+  await userEvent.click(smart("Biggest files"));
   await waitFor(() => expect(lastQuery()).toMatchObject({ scope: { kind: "files" }, sort: "size", descending: true }));
 });
 
@@ -350,9 +356,9 @@ it("switches the view with Ctrl and a number", async () => {
   serve(3, folders);
   render(<App />);
   await screen.findByText("alpha");
-  await userEvent.keyboard("{Control>}3{/Control}");
+  await userEvent.keyboard("{Control>}4{/Control}");
   await waitFor(() => expect(lastQuery()).toMatchObject({ scope: { kind: "files" }, sort: "size", descending: true }));
-  expect(screen.getByRole("button", { name: "Biggest files" }).getAttribute("aria-pressed")).toBe("true");
+  expect(smart("Biggest files").getAttribute("aria-pressed")).toBe("true");
   await userEvent.keyboard("{Control>}1{/Control}");
   await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "children", parent: 0 }));
 });
@@ -447,7 +453,7 @@ it("offers Safe to remove, largest saving first", async () => {
   serve(2, (i) => item(i + 1, { verdict: "safe", diskSize: 5000, reclaimable: 700 }));
   render(<App />);
   await screen.findByText("item-1");
-  await userEvent.click(screen.getByRole("button", { name: "Safe to remove" }));
+  await userEvent.click(smart("Safe to remove"));
   await waitFor(() =>
     expect(lastQuery()).toMatchObject({ scope: { kind: "roots", verdict: "safe" }, sort: "reclaimable", descending: true }),
   );
@@ -600,4 +606,109 @@ it("offers its two entries in the menu", async () => {
   await screen.findByText(/Nothing here matches/);
   const add = within(await openMenu("Remove")).getByRole("menuitem", { name: "Add to removal list" });
   expect(add.getAttribute("aria-disabled")).toBe("true");
+});
+
+// ---- smart views -----------------------------------------------------------------------
+
+const project = (part: Partial<ProjectRow> = {}): Row => ({
+  row: "project",
+  id: 7,
+  name: "shop",
+  path: "C:\\code\\shop",
+  folders: [8, 9],
+  size: 3000,
+  frees: 2000,
+  lastWorkedMs: null,
+  ...part,
+});
+
+it("every smart view asks its own question, from the drop-down and from the menu", async () => {
+  mocked.getSummary.mockResolvedValue(summary({ earlier: [2000, 1000] }));
+  serve(0, folders);
+  render(<App />);
+  await screen.findByText(/Nothing here matches/);
+  const GB = 1024 ** 3;
+  const asked = [
+    ["Biggest files", { kind: "files" }],
+    ["Safe to remove", { kind: "roots", verdict: "safe" }],
+    ["What grew", { kind: "grew", since: 2000 }],
+    ["Large and untouched", { kind: "untouched", minSize: GB, days: 365 }],
+    ["Project leftovers", { kind: "projects", idleDays: null }],
+  ] as const;
+  for (const [name, scope] of asked) {
+    await userEvent.click(smart(name));
+    await waitFor(() => expect(lastQuery().scope).toEqual(scope));
+    expect(smart(name).getAttribute("aria-pressed")).toBe("true");
+  }
+  await userEvent.keyboard("{Control>}1{/Control}");
+  for (const [i, [name, scope]] of asked.entries()) {
+    await userEvent.click(within(await openMenu("View")).getByRole("menuitemradio", { name }));
+    await waitFor(() => expect(lastQuery().scope).toEqual(scope));
+    await userEvent.keyboard("{Control>}1{/Control}");
+    await waitFor(() => expect(lastQuery().scope.kind).toBe("children"));
+    await userEvent.keyboard(`{Control>}${i + 4}{/Control}`);
+    await waitFor(() => expect(lastQuery().scope).toEqual(scope));
+  }
+});
+
+it("What grew says why it is empty when there is only one saved scan, and asks nothing", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  mocked.queryRows.mockClear();
+  await userEvent.click(smart("What grew"));
+  await screen.findByText(/no earlier scan of this drive to compare with yet/);
+  expect(mocked.queryRows).not.toHaveBeenCalled();
+});
+
+it("What grew compares with the scan that is picked, in its own order", async () => {
+  mocked.getSummary.mockResolvedValue(summary({ earlier: [2_000_000, 1_000_000], notSaved: "The drive is full." }));
+  serve(1, (_i, query) =>
+    query.scope.kind === "grew"
+      ? { ...(item(4, { kind: "dir", name: "renders", diskSize: 5000 }) as NodeInfo), row: "grown", path: "C:\\renders", then: null, gain: 3072 }
+      : item(5),
+  );
+  render(<App />);
+  await screen.findByText("item-5");
+  await userEvent.click(smart("What grew"));
+  await screen.findByText("+3.0 KB");
+  screen.getByText("new");
+  screen.getByText(/could not be saved.*The drive is full/);
+  expect(screen.queryByLabelText("Sort by")).toBeNull();
+  within(await openMenu("Sort")).getByRole("menuitemradio", { name: "Name" });
+  expect(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "Name" }).getAttribute("aria-disabled")).toBe("true");
+  await userEvent.selectOptions(screen.getByLabelText("Since"), "1000000");
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "grew", since: 1_000_000 }));
+  // A row opens like any folder.
+  await userEvent.dblClick(await screen.findByText("renders"));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "children", parent: 4 }));
+});
+
+it("Large and untouched takes another size and age", async () => {
+  serve(3, folders);
+  render(<App />);
+  await screen.findByText("alpha");
+  await userEvent.click(smart("Large and untouched"));
+  await userEvent.selectOptions(await screen.findByLabelText("At least"), "100 MB");
+  await userEvent.selectOptions(screen.getByLabelText("Nothing new for"), "3 years");
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "untouched", minSize: 100 * 1024 ** 2, days: 1095 }));
+});
+
+it("a project's leftovers go on the removal list together, and the project opens to its folders", async () => {
+  serve(1, (_i, query) => (query.scope.kind === "projects" ? project() : item(8, { kind: "dir", name: "node_modules" })));
+  render(<App />);
+  await screen.findByText("node_modules");
+  await userEvent.click(smart("Project leftovers"));
+  await userEvent.click(await screen.findByRole("button", { name: "Add 2 folders to removal list" }));
+  screen.getByText("2 items on the removal list");
+  await userEvent.click(screen.getByRole("button", { name: "Take off removal list" }));
+  expect(screen.queryByText("2 items on the removal list")).toBeNull();
+  act(() => screen.getByRole("listbox").focus());
+  await userEvent.keyboard(" ");
+  screen.getByText("2 items on the removal list");
+
+  await userEvent.click(screen.getByRole("button", { name: "Untouched for six months" }));
+  await waitFor(() => expect(lastQuery().scope).toMatchObject({ kind: "projects", idleDays: 182 }));
+  await userEvent.dblClick(await screen.findByText("shop", { selector: ".name" }));
+  await waitFor(() => expect(lastQuery().scope).toEqual({ kind: "projectFolders", project: 7 }));
 });

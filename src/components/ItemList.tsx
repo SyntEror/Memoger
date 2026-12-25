@@ -1,8 +1,9 @@
 import { type KeyboardEvent, type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import * as api from "../api";
 import { formatBytes, formatCount, formatDate } from "../format";
-import { CATEGORY_LABEL, VERDICT_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type NodeKind, type Query, type Row, type Scope, type Sort, type Verdict } from "../types";
-import { GROUP_LABEL, ListControls, VIEW_LABEL, type View } from "./ListControls";
+import { CATEGORY_LABEL, VERDICT_LABEL, type AgeBand, type Category, type Filter, type GroupBy, type ItemRef, type NodeKind, type ProjectRow, type Query, type Row, type Scope, type Sort, type Verdict } from "../types";
+import { GROUP_LABEL, inFixedOrder, ListControls, UNTOUCHED, VIEW_LABEL, type View } from "./ListControls";
+import { EmptyView } from "./SmartViews";
 import { PickedMark, VerdictMark } from "./VerdictMark";
 import { VirtualList } from "./VirtualList";
 
@@ -81,6 +82,8 @@ export interface ListHandle {
   canGoUp: boolean;
   /** What the selected row is. Null for a group, and when no row is selected. */
   selectedKind: NodeKind | null;
+  /** False for a list that comes in one order only. */
+  canSort: boolean;
   /** Whether the selected row may go on the removal list, or is on it and may come off. */
   canToggle: boolean;
   changeView: (view: View) => void;
@@ -93,12 +96,20 @@ interface Props {
   rootNode: number;
   rootLabel: string;
   lastAccessRecorded: boolean;
+  /** The saved scans to compare with, newest first, and why this one could not be saved. */
+  earlier: number[];
+  notSaved: string | null;
+  wholeDrive: boolean;
   query: Query;
   setQuery: (query: Query) => void;
   onSelect: (item: ItemRef | null) => void;
+  /** Hears of a selected row that is more than one item: a project. */
+  onSelectMany: (row: ProjectRow | null) => void;
   /** The removal list, and adding to it or taking off. */
   basket: number[];
   onToggle: (node: number) => void;
+  /** Puts these on the removal list, or takes them all off. */
+  onPick: (nodes: number[], on: boolean) => void;
   /** Off while Memoger runs as administrator. */
   removal: boolean;
   onError: (error: unknown) => void;
@@ -106,7 +117,9 @@ interface Props {
 }
 
 /** The ranked list: its controls, the way down into folders and groups, and the rows. */
-export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query, setQuery, onSelect, basket, onToggle, removal, onError, handle }: Props) {
+export function ItemList(props: Props) {
+  const { scan, rootNode, rootLabel, lastAccessRecorded, earlier, notSaved, wholeDrive, query, setQuery } = props;
+  const { onSelect, onSelectMany, basket, onToggle, onPick, removal, onError, handle } = props;
   const [view, setView] = useState<View>("folders");
   const [groupBy, setGroupBy] = useState<GroupBy>("category");
   const [levels, setLevels] = useState<Level[]>([{ scope: query.scope, label: rootLabel, index: 0 }]);
@@ -129,6 +142,11 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
     (page: number) => {
       if (book.asked.has(page)) return;
       book.asked.add(page);
+      if (query.scope.kind === "grew" && !query.scope.since) {
+        book.answered = true; // there is no earlier scan to ask about
+        redraw();
+        return;
+      }
       api.queryRows(scan, { ...query, offset: page * PAGE, limit: PAGE }).then(
         (result) => {
           book.pages.set(page, result.rows);
@@ -156,15 +174,25 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
   const rowAt = (index: number) => book.pages.get(Math.floor(index / PAGE))?.[index % PAGE];
   const count = Math.min(total, MOST_ROWS);
   const activeRow = rowAt(active);
-  const activeNode = activeRow?.row === "item" ? activeRow.id : null;
+  /** The one item the selected row stands for, if it does. */
+  const activeItem = activeRow?.row === "item" || activeRow?.row === "grown" ? activeRow : null;
+  const activeNode = activeItem?.id ?? null;
+  const activeProject = activeRow?.row === "project" ? activeRow : null;
 
   useEffect(() => {
     onSelect(activeNode === null ? null : { scan, node: activeNode });
   }, [activeNode, scan, onSelect]);
 
+  useEffect(() => {
+    onSelectMany(activeProject);
+    return () => onSelectMany(null);
+  }, [activeProject, onSelectMany]);
+
   /** Among the topmost Safe items what a row frees leads, and its size stands in the other column. */
   const leadsWithFrees = query.scope.kind === "roots";
   const figures = (row: Row): [lead: number, other: number] => {
+    if (row.row === "grown") return [row.gain, 0];
+    if (row.row === "project") return [row.frees, 0];
     if (row.row === "group") return [row.diskSize, 0];
     return leadsWithFrees ? [row.reclaimable, row.diskSize] : [row.diskSize, row.reclaimable];
   };
@@ -175,9 +203,10 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
 
   // A folder that holds something to keep looks like any other here. The review says so.
   const canToggle =
-    activeRow?.row === "item" &&
-    (basket.includes(activeRow.id) ||
-      (removal && activeRow.verdict !== "keep" && activeRow.kind !== "link" && !activeRow.unreadable && !activeRow.gone));
+    activeItem !== null &&
+    (basket.includes(activeItem.id) ||
+      (removal && activeItem.verdict !== "keep" && activeItem.kind !== "link" && !activeItem.unreadable && !activeItem.gone));
+  const allPicked = (nodes: number[]) => nodes.every((node) => basket.includes(node));
 
   // ---- moving around -------------------------------------------------------------------
 
@@ -204,8 +233,17 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
         descending: true,
         filter: { category, text },
       });
-    } else {
+    } else if (next === "files") {
       startAt(next, { kind: "files" }, VIEW_LABEL[next]);
+    } else {
+      const scope: Scope =
+        next === "grew" ? { kind: "grew", since: earlier[0] ?? 0 } : next === "untouched" ? UNTOUCHED : { kind: "projects", idleDays: null };
+      const { category, text } = query.filter;
+      startAt(next, scope, VIEW_LABEL[next], {
+        sort: "size",
+        descending: true,
+        filter: next === "projects" ? { text } : { category, text }, // a project has no one category
+      });
     }
   };
 
@@ -218,6 +256,8 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
       const field = GROUP_FILTER[query.scope.by];
       next = { scope: { kind: "files" }, label: groupLabel(query.scope.by, row), index: 0, clear: field };
       filter = { ...filter, [field]: row.key };
+    } else if (row.row === "project") {
+      next = { scope: { kind: "projectFolders", project: row.id }, label: row.name, index: 0 };
     } else if (row.kind === "dir") {
       next = { scope: { kind: "children", parent: row.id }, label: row.name, index: 0 };
     } else {
@@ -280,7 +320,8 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
   useImperativeHandle(handle, () => ({
     view,
     canGoUp: levels.length > 1,
-    selectedKind: activeRow?.row === "item" ? activeRow.kind : null,
+    selectedKind: activeItem?.kind ?? null,
+    canSort: !inFixedOrder(query.scope),
     canToggle,
     changeView,
     changeSort,
@@ -300,7 +341,10 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
       ArrowRight: () => open(activeRow, active),
       Backspace: () => backTo(levels.length - 2),
       ArrowLeft: () => backTo(levels.length - 2),
-      " ": () => canToggle && activeNode !== null && onToggle(activeNode),
+      " ": () => {
+        if (canToggle && activeNode !== null) onToggle(activeNode);
+        else if (activeProject && (removal || allPicked(activeProject.folders))) onPick(activeProject.folders, !allPicked(activeProject.folders));
+      },
     };
     const move = moves[event.key];
     if (!move) return;
@@ -341,9 +385,48 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
         <span className="meter">
           <span style={{ width: `${largest ? (lead / largest) * 100 : 0}%` }} />
         </span>
-        <span className="fig">{formatBytes(lead)}</span>
+        <span className="fig">
+          {row.row === "grown" && "+"}
+          {formatBytes(lead)}
+        </span>
       </span>
     );
+    if (row.row === "project") {
+      return (
+        <div key={index} {...common}>
+          {size}
+          <span className="cell-name" title={row.path}>
+            {allPicked(row.folders) && <PickedMark />}
+            <Icon kind="dir" />
+            <span className="name">
+              {row.name} <span className="quiet">{row.path}</span>
+            </span>
+          </span>
+          <span className="fig cell-free">{formatBytes(row.size)}</span>
+          <span className="cell-count">{formatCount(row.folders.length)}</span>
+          <span className="cell-date">{formatDate(row.lastWorkedMs ?? 0) || "Not known"}</span>
+        </div>
+      );
+    }
+    if (row.row === "grown") {
+      return (
+        <div key={index} {...common}>
+          {size}
+          <span className="cell-name" title={row.path}>
+            {basket.includes(row.id) && <PickedMark />}
+            <Icon kind={row.kind} />
+            <span className="name">
+              {row.name} <span className="quiet">{row.path}</span>
+            </span>
+          </span>
+          <span className="fig cell-free">{row.then === null ? <span className="quiet">new</span> : formatBytes(row.then)}</span>
+          <span className="fig cell-free">{formatBytes(row.diskSize)}</span>
+          <span>
+            <VerdictMark verdict={row.verdict} />
+          </span>
+        </div>
+      );
+    }
     if (row.row === "group") {
       return (
         <div key={index} {...common}>
@@ -384,13 +467,17 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
     );
   };
 
+  const ownColumns = ["groups", "grew", "projects"].includes(query.scope.kind);
   return (
     <section
-      className={["pane", !lastAccessRecorded && "no-opened", query.scope.kind === "groups" && "groups"].filter(Boolean).join(" ")}
+      className={["pane", !lastAccessRecorded && "no-opened", ownColumns && `own ${query.scope.kind}`].filter(Boolean).join(" ")}
       aria-label="What is using the space"
     >
       <ListControls
         view={view}
+        top={levels[0].scope}
+        onTop={(scope) => startAt(view, scope, VIEW_LABEL[view])}
+        earlier={earlier}
         groupBy={groupBy}
         query={query}
         lastAccessRecorded={lastAccessRecorded}
@@ -430,9 +517,25 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
       </ListControls>
 
       <div className="cols head" aria-hidden="true">
-        <span className="label">{leadsWithFrees ? "Frees" : "Size on disk"}</span>
-        <span className="label">Name</span>
-        {query.scope.kind !== "groups" && (
+        <span className="label">
+          {query.scope.kind === "grew" ? "Grew by" : leadsWithFrees || query.scope.kind === "projects" ? "Frees" : "Size on disk"}
+        </span>
+        <span className="label">{query.scope.kind === "projects" ? "Project" : "Name"}</span>
+        {query.scope.kind === "grew" && (
+          <>
+            <span className="label cell-free">Then</span>
+            <span className="label cell-free">Now</span>
+            <span className="label">Verdict</span>
+          </>
+        )}
+        {query.scope.kind === "projects" && (
+          <>
+            <span className="label cell-free">Size on disk</span>
+            <span className="label cell-free">Folders</span>
+            <span className="label">Last worked on</span>
+          </>
+        )}
+        {!ownColumns && (
           <>
             <span className="label">Verdict</span>
             <span className="label cell-free">{leadsWithFrees ? "Size on disk" : "Safe to free"}</span>
@@ -460,7 +563,10 @@ export function ItemList({ scan, rootNode, rootLabel, lastAccessRecorded, query,
         resetKey={book}
       />
       {book.answered && total === 0 && (
-        <p className="empty">Nothing here matches. Loosen a filter, or choose another category.</p>
+        <EmptyView scope={query.scope} filtered={Boolean(query.filter.text || query.filter.category)} wholeDrive={wholeDrive} />
+      )}
+      {query.scope.kind === "grew" && notSaved && (
+        <p className="empty">This scan could not be saved, so a later one cannot be compared with it. {notSaved}</p>
       )}
     </section>
   );

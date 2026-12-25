@@ -1121,6 +1121,61 @@ select:hover {
   border-color: var(--ink-2);
 }
 
+.ghost[aria-pressed="true"],
+.smart.current {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--surface);
+}
+
+/* The smart views, on the browser's top layer under the button that opens them. */
+.smart-menu {
+  position-area: bottom span-right;
+  position-try-fallbacks: flip-block;
+  width: 360px;
+  margin: 3px 0;
+  padding: var(--s1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-m);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.smart-menu button {
+  width: 100%;
+  min-height: 44px;
+  padding: var(--s1) var(--s3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  border: 0;
+  border-radius: var(--r-s);
+  background: transparent;
+  text-align: left;
+}
+
+.smart-menu b,
+.smart-menu b + .quiet {
+  display: block;
+}
+
+.smart-menu .quiet {
+  font-size: var(--fs-small);
+}
+
+.smart-menu button:hover,
+.smart-menu button:focus {
+  background: var(--surface-2);
+}
+
+.smart-menu button:focus,
+.smart-menu [aria-pressed="true"] {
+  outline: 0;
+  box-shadow: inset 3px 0 0 var(--ink);
+}
+
 /* An arrow for the sort direction: up for ascending, down for descending. */
 .arrow {
   width: 0;
@@ -1228,6 +1283,14 @@ select:hover {
   grid-template-columns: 168px minmax(0, 1fr) 140px;
 }
 
+.pane.grew .cols {
+  grid-template-columns: 168px minmax(120px, 1fr) 76px 76px 84px;
+}
+
+.pane.projects .cols {
+  grid-template-columns: 168px minmax(120px, 1fr) 76px 60px 96px;
+}
+
 /* A narrower pane drops the columns that say least, a few at a time. The verdict stays. */
 @container (max-width: 1080px) {
   .col-created,
@@ -1235,7 +1298,7 @@ select:hover {
     display: none;
   }
 
-  .pane:not(.groups) .cols {
+  .pane:not(.own) .cols {
     grid-template-columns: 168px minmax(120px, 1fr) 84px 76px 84px 124px 84px;
   }
 }
@@ -1245,7 +1308,7 @@ select:hover {
     display: none;
   }
 
-  .pane:not(.groups) .cols {
+  .pane:not(.own) .cols {
     grid-template-columns: 168px minmax(120px, 1fr) 84px 76px 116px 84px;
   }
 }
@@ -1255,7 +1318,7 @@ select:hover {
     display: none;
   }
 
-  .pane:not(.groups) .cols {
+  .pane:not(.own) .cols {
     grid-template-columns: 160px minmax(100px, 1fr) 84px 76px 84px;
   }
 }

@@ -5,14 +5,15 @@ import { DetailPanel } from "./components/DetailPanel";
 import { dialogOpen } from "./components/Dialog";
 import { HoldingArea } from "./components/HoldingArea";
 import { ItemList, type ListHandle } from "./components/ItemList";
-import { SORT_LABEL, VIEW_LABEL, type View } from "./components/ListControls";
+import { isSmart, SORT_LABEL, VIEW_LABEL, type View } from "./components/ListControls";
 import type { MenuDef } from "./components/MenuBar";
 import { RemovalReview } from "./components/RemovalReview";
 import { RemovalTray } from "./components/RemovalTray";
+import { ProjectPanel } from "./components/SmartViews";
 import { AboutDialog, TitleBar } from "./components/TitleBar";
 import { TopStrip } from "./components/TopStrip";
 import { formatBytes } from "./format";
-import type { ScanRoot, Sort } from "./types";
+import type { ProjectRow, ScanRoot, Sort } from "./types";
 import { useMemoger } from "./useMemoger";
 
 /** The scan root's folders, filling in while the scan runs. */
@@ -36,6 +37,8 @@ export default function App() {
   const m = useMemoger();
   const { picture, summary, scanning } = m;
   const list = useRef<ListHandle>(null);
+  /** The selected row, when it stands for more than one item. */
+  const [many, setMany] = useState<ProjectRow | null>(null);
   const [about, setAbout] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [holding, setHolding] = useState(false);
@@ -104,13 +107,16 @@ export default function App() {
       {
         label: "View",
         entries: [
-          ...(Object.keys(VIEW_LABEL) as View[]).map((view, i) => ({
-            label: VIEW_LABEL[view],
-            shortcut: `Ctrl+${i + 1}`,
-            checked: shown?.view === view,
-            disabled: !shown,
-            onSelect: () => shown?.changeView(view),
-          })),
+          ...(Object.keys(VIEW_LABEL) as View[]).flatMap((view, i, views) => [
+            ...(isSmart(view) && !isSmart(views[i - 1]) ? [{ separator: true } as const, { heading: "Smart views" }] : []),
+            {
+              label: VIEW_LABEL[view],
+              shortcut: `Ctrl+${i + 1}`,
+              checked: shown?.view === view,
+              disabled: !shown,
+              onSelect: () => shown?.changeView(view),
+            },
+          ]),
           { separator: true },
           { label: "Up one level", shortcut: "Alt+Up", disabled: !shown?.canGoUp, onSelect: () => shown?.goUp() },
         ],
@@ -138,7 +144,7 @@ export default function App() {
           ...sorts.map((sort) => ({
             label: SORT_LABEL[sort],
             checked: m.query.sort === sort,
-            disabled: !shown,
+            disabled: !shown?.canSort,
             onSelect: () => shown?.changeSort(sort, m.query.descending),
           })),
           { separator: true },
@@ -146,7 +152,7 @@ export default function App() {
           ...[true, false].map((descending) => ({
             label: descending ? "Descending" : "Ascending",
             checked: m.query.descending === descending,
-            disabled: !shown,
+            disabled: !shown?.canSort,
             onSelect: () => shown?.changeSort(m.query.sort, descending),
           })),
         ],
@@ -188,7 +194,7 @@ export default function App() {
             bytes={picture.categoryBytes}
             whole={picture.whole}
             active={m.query.filter.category ?? null}
-            disabled={scanning}
+            disabled={scanning || m.query.scope.kind === "projects"}
             onPick={(category) => m.setQuery({ ...m.query, filter: { ...m.query.filter, category }, offset: 0 })}
           />
         )}
@@ -206,24 +212,33 @@ export default function App() {
                 rootNode={summary.rootNode}
                 rootLabel={summary.root}
                 lastAccessRecorded={summary.lastAccessRecorded}
+                earlier={summary.earlier}
+                notSaved={summary.notSaved}
+                wholeDrive={summary.wholeDrive}
                 query={m.query}
                 setQuery={m.setQuery}
                 onSelect={m.select}
+                onSelectMany={setMany}
                 basket={m.basket}
                 onToggle={m.toggleBasket}
+                onPick={m.pick}
                 removal={!summary.elevated}
                 onError={m.report}
                 handle={list}
               />
-              <DetailPanel
-                selected={m.selected}
-                lastAccessRecorded={summary.lastAccessRecorded}
-                basket={m.basket}
-                onToggle={m.toggleBasket}
-                removal={!summary.elevated}
-                onScanFolder={(item) => scan({ kind: "folder", item })}
-                onError={m.report}
-              />
+              {many ? (
+                <ProjectPanel scan={summary.scan} project={many} basket={m.basket} onPick={m.pick} removal={!summary.elevated} onError={m.report} />
+              ) : (
+                <DetailPanel
+                  selected={m.selected}
+                  lastAccessRecorded={summary.lastAccessRecorded}
+                  basket={m.basket}
+                  onToggle={m.toggleBasket}
+                  removal={!summary.elevated}
+                  onScanFolder={(item) => scan({ kind: "folder", item })}
+                  onError={m.report}
+                />
+              )}
             </div>
           )
         )}
