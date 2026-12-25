@@ -95,8 +95,10 @@ export function GoalDialog({ scan, basket, held, onClose, onReview, onError }: P
               {plan.listed > 0 && <>What is on the removal list already frees {formatBytes(plan.listed)}. </>}
               {plan.add.length > 0 && (
                 <b>
-                  {plan.listed > 0 ? "With" : "Removing"} {countOf(plan.add.length, "Safe item")}
-                  {plan.listed > 0 && " more"}, {formatBytes(plan.total)} {plan.listed > 0 ? "in all" : "comes free"}.{" "}
+                  {plan.listed > 0
+                    ? `With ${countOf(plan.add.length, "more Safe item")} it frees `
+                    : `${countOf(plan.add.length, "Safe item")} ${plan.add.length === 1 ? "frees" : "free"} `}
+                  {formatBytes(plan.total)}.{" "}
                 </b>
               )}
               {plan.short > 0 && (

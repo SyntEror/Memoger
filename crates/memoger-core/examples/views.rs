@@ -1,12 +1,16 @@
 //! Scans a drive and times every smart view on it. Prints counts and times, never a name.
 //!
 //!     cargo run -p memoger-core --release --example views -- C:\
+//!
+//! With a file name after the drive it also searches for duplicates, which reads contents, and
+//! writes what it found there: set, size, "last opened" at the scan (Unix ms), path.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use memoger_core::detect::{classifier, shared_stores};
+use memoger_core::duplicates::{candidates, find};
 use memoger_core::goal::plan;
 use memoger_core::index::NodeId;
 use memoger_core::query::{Filter, Query, QueryEngine, Row, Scope, Sort};
@@ -65,4 +69,29 @@ fn main() {
             plan.review.len(),
         ));
     }
+
+    let Some(report) = std::env::args().nth(2) else { return };
+    let files = candidates(&index, 10 << 20);
+    lap(&format!("duplicates: {} files to compare", files.len()));
+    let whole = AtomicU64::new(0);
+    let found = find(files, &AtomicBool::new(false), &|progress| {
+        whole.fetch_max(progress.of_bytes, Ordering::Relaxed);
+    })
+    .unwrap();
+    lap(&format!(
+        "duplicates: {} sets free up to {} MB; {} MB read whole; {} not compared; {} dates may move",
+        found.sets.len(),
+        found.sets.iter().map(|set| set.frees(&index)).sum::<u64>() >> 20,
+        whole.into_inner() >> 20,
+        found.unread,
+        found.dates_may_move,
+    ));
+    let mut lines = String::new();
+    for (at, set) in found.sets.iter().enumerate() {
+        for name in set.copies.iter().flat_map(|copy| &copy.names) {
+            let opened = index.info(*name).unwrap().accessed_ms;
+            lines += &format!("{at}\t{}\t{opened}\t{}\n", set.size, index.path(*name).unwrap().display());
+        }
+    }
+    std::fs::write(report, lines).unwrap();
 }

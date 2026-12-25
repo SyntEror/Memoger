@@ -27,7 +27,7 @@ like a polished paid app all the same.
 
 ## What it does today
 
-This is steps 1 and 2 of three: see everything, and know what is safe.
+All three steps of the plan are built: see everything, know what is safe, and smart views.
 
 - **Scan** a whole internal NTFS drive, or one folder on its own. Totals, the largest
   folders and the drive bar fill in while the scan runs, and a scan can be cancelled.
@@ -45,9 +45,9 @@ This is steps 1 and 2 of three: see everything, and know what is safe.
   `package.json` or `Cargo.toml`), a tool's cache (npm, pnpm, cargo and others), or you
   (Documents, Downloads, Pictures and the like). An owner matched by name only is marked
   "likely".
-- **A list to go through everything.** Five views: Folders (open a folder to go down a
-  level, with a trail back up), All files, Biggest files, Grouped by category, owner,
-  file type, age or verdict, and Safe to remove. Sort by size, date modified, date created, last opened, name or the
+- **A list to go through everything.** Folders (open a folder to go down a level, with a
+  trail back up), All files, and Grouped by category, owner, file type, age or verdict.
+  Six more are under [Smart views](#smart-views). Sort by size, date modified, date created, last opened, name or the
   number of items inside. Filter by category, minimum size, when it was last modified, or
   text in the name or folder. The list works from the keyboard.
 - **A detail panel** for the selected row: full path, size on disk, what is inside it by
@@ -66,6 +66,13 @@ This is steps 1 and 2 of three: see everything, and know what is safe.
   moves, and refused if its proof is gone. It moves to a `Memoger Holding` folder on the
   same drive, not the Recycle Bin, and can be put back exactly where it was. The space
   comes back when you delete it there for good, which asks again.
+- **A reclaim goal.** Remove > Free up space asks how much more free space you need and
+  picks Safe items to reach it, leaving the packages projects share until last. If Safe is
+  not enough it says how much is missing and shows large things to look at yourself, which
+  it never adds. Nothing moves until you have been through the usual review.
+- **Look as administrator.** File > Look as administrator starts Memoger again through
+  Windows' own permission prompt, to see folders Windows otherwise refuses. That window
+  only looks: it moves, puts back and deletes nothing.
 - **Open in File Explorer** for any row.
 - **Its own title bar and menu** in place of the one Windows draws: File, View, Remove, Sort
   and Help, each entry something the window already does. See
@@ -74,6 +81,19 @@ This is steps 1 and 2 of three: see everything, and know what is safe.
 
 In testing, a full scan of a 2 TB drive holding 7.8 million files took about 31 seconds
 and used about 1 GB of memory. Other hardware will differ.
+
+## Smart views
+
+| View | What it lists |
+| --- | --- |
+| **Biggest files** | The largest files anywhere |
+| **Safe to remove** | What a rule can prove is safe, largest saving first |
+| **What grew** | The folders that gained space since an earlier scan you pick |
+| **Large and untouched** | Big things in which nothing has changed for a long time |
+| **Project leftovers** | Per project, the folders its own tools make again, and when it was last worked on |
+| **Duplicates** | Files with exactly the same contents, compared when you ask for it |
+
+In Duplicates nothing is ticked for you, and the last copy of a file cannot be ticked.
 
 ## The window and its menu
 
@@ -84,15 +104,15 @@ are at the right.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/menu-dark.png">
-    <img src="docs/menu-light.png" alt="The title bar with the View menu open: Folders, All files, Biggest files, Grouped, and Up one level, each with its shortcut" width="640">
+    <img src="docs/menu-light.png" alt="The title bar with the View menu open: Folders, All files, Grouped, the six smart views, and Up one level, each with its shortcut" width="640">
   </picture>
 </p>
 
 | Menu | What is in it |
 | --- | --- |
-| **File** | Scan a drive, scan again, scan only the selected folder, cancel a scan, open the selected item in File Explorer, exit |
-| **View** | Folders, All files, Biggest files, Grouped, Safe to remove, and up one level |
-| **Remove** | Add to or take off the removal list, review and remove, clear the list, put back what was just moved, open the holding area |
+| **File** | Scan a drive, scan again, scan only the selected folder, cancel a scan, open the selected item in File Explorer, look as administrator, exit |
+| **View** | Folders, All files, Grouped, the six smart views, and up one level |
+| **Remove** | Add to or take off the removal list, review and remove, clear the list, put back what was just moved, free up space, open the holding area |
 | **Sort** | What to sort by, and descending or ascending |
 | **Help** | About Memoger |
 
@@ -106,7 +126,8 @@ sort order the list is in.
 | Arrow keys, `Home`, `End` | Move along the bar and inside a menu |
 | `Enter` or `Space` | Choose the entry |
 | `Esc` | Close the menu, then leave the bar |
-| `Ctrl` + `1` to `5` | Folders, All files, Biggest files, Grouped, Safe to remove |
+| `Ctrl` + `1` to `3` | Folders, All files, Grouped |
+| `Ctrl` + `4` to `9` | The smart views, in the order of the table above |
 | `Space` in the list | Add the selected item to the removal list, or take it off |
 | `Alt` + `Up` | Up one level |
 | `Ctrl` + `E` | Open the selected item in File Explorer |
@@ -119,20 +140,25 @@ still maximizes and restores the window, and `Alt` + `Space` still opens the win
 
 ## What it does not do yet
 
-- Step 3 is smart views: large and untouched, developer leftovers by project, duplicates,
-  what grew since an earlier scan, and a reclaim goal.
+- It opens no earlier scan to look around in: a saved scan is only for comparing.
 - There is no treemap or other diagram. That is a choice, not a gap.
 
-The whole design, including the parts not built yet, is in
+The whole design is in
 [docs/superpowers/specs/2026-12-23-memoger-design.md](docs/superpowers/specs/2026-12-23-memoger-design.md).
-The plans steps 1 and 2 were built from are in
+The plans it was built from are in
 [docs/superpowers/plans](docs/superpowers/plans).
 
 ## Safety
 
 - **Scanning changes nothing.** The scanner reads folder listings. The only files it opens
   are small records: the lists of installed games, and the first bytes of a `CACHEDIR.TAG`.
-  A scan lives in memory and is gone when the app closes.
+- **Contents are read only for duplicates.** When you press Find duplicates, Memoger reads
+  files marked Review that have the same size and compares them. It skips files that are only in the
+  cloud, asks Windows to leave "last opened" alone, and says so if it could not.
+- **Scans of a whole drive are saved on this PC**, in Memoger's own folder under
+  `%LOCALAPPDATA%`, so What grew has something to compare with. They hold folder names and
+  sizes, no contents, and never leave the PC. The scan you browse is in memory: after
+  closing the app you scan again.
 - **Removing is a move you confirm.** An item moves in one step on the same drive; nothing
   is copied, nothing is overwritten, and putting back is refused when something else is in
   its place. A journal in the holding folder settles a move that was interrupted. Only
@@ -143,11 +169,11 @@ The plans steps 1 and 2 were built from are in
   [src-tauri/tests/lockdown.rs](src-tauri/tests/lockdown.rs) fail if that changes.
 - **Links are never followed.** Junctions, symbolic links and mount points are listed as
   links with the place they point to. Nothing behind them is counted or opened.
-- **A narrow interface.** The window can call thirteen commands of Memoger's own, the four
+- **A narrow interface.** The window can call seventeen commands of Memoger's own, the four
   window calls its title bar needs (drag, minimize, maximize or restore, close), and
   nothing else. It names items by id, never by path, and "Open in File Explorer" passes
   the path as an argument, not through a shell.
-- **No administrator rights.** A folder Windows refuses is listed as unread. It is never
+- **No administrator rights unless you ask.** A folder Windows refuses is listed as unread. It is never
   skipped silently or counted as empty.
 
 ## Requirements
@@ -210,18 +236,21 @@ crates/memoger-core/      the scanner, the index and the queries; no interface c
   src/frees.rs            what removing something really gives back
   src/holding.rs          the holding area and its journal
   src/remove.rs           reads an item again, then moves it
+  src/snapshot.rs         saved scans and what grew
+  src/duplicates.rs       files with the same contents
+  src/goal.rs             what to remove to reach a goal
   src/query.rs            sort, group, filter, one page of rows at a time
   src/category.rs         the twelve categories
   src/zone.rs, detect/    known folders, installed programs, games
   src/volume.rs           drives and the used-space check
-  examples/scan.rs        command-line scan with timings
-src-tauri/                the app shell: thirteen commands, state, security settings
+  examples/               command-line scan, and the smart views, with timings
+src-tauri/                the app shell: seventeen commands, state, security settings
 src/                      the interface: React and TypeScript
   components/TitleBar.tsx the window's own bar and the About dialog
   components/MenuBar.tsx  the menu bar and its keyboard handling
   components/Dialog.tsx   the one dialog every popup uses
   styles/tokens.css       colours, type and spacing
-docs/superpowers/         the design and the plans for steps 1 and 2
+docs/superpowers/         the design and the plans
 docs/brand/               the icon and banner (SVG sources and exports)
 ```
 

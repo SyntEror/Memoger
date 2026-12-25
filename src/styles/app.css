@@ -1379,6 +1379,11 @@ select:hover {
   overflow: hidden scroll;
 }
 
+/* With no rows, what is said instead stands right under the headings. */
+.pane:has(.vlist.none) {
+  grid-template-rows: auto auto auto 0 minmax(0, 1fr);
+}
+
 .vlist:focus-visible {
   outline-offset: -2px;
 }

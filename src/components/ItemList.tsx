@@ -576,7 +576,7 @@ export function ItemList(props: Props) {
       </div>
 
       <VirtualList
-        className="vlist"
+        className={book.answered && !count ? "vlist none" : "vlist"}
         role="listbox"
         tabIndex={0}
         aria-label="Items, largest first unless sorted otherwise"
