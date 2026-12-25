@@ -59,7 +59,7 @@ fn shared_bytes(arena: &Arena, file: usize) -> u64 {
 /// `link_count` is `None` for a whole-drive scan, where every name of a file is in the scan.
 /// For a scan of one folder it returns each file's real number of names, and a file counts
 /// only when all of them are inside the selection.
-pub fn frees_together(index: &Index, items: &[NodeId], link_count: Option<&(dyn Fn(&Path) -> Option<u32> + Sync)>) -> u64 {
+pub fn frees_together(index: &Index, items: &[NodeId], link_count: Option<&LinkCount<'_>>) -> u64 {
     let arena = index.arena();
     let mut chosen: Vec<u32> = items.iter().map(|item| item.0).filter(|&id| (id as usize) < arena.nodes.len()).collect();
     chosen.sort_unstable();
@@ -117,9 +117,73 @@ pub fn frees_together(index: &Index, items: &[NodeId], link_count: Option<&(dyn 
 
 /// `frees_together`, asking Windows for real link counts unless the scan is of a whole drive.
 pub fn frees_on_disk(index: &Index, items: &[NodeId]) -> u64 {
-    let ask = |file: &Path| crate::winfs::link_count(file).ok();
+    frees_together(index, items, link_counts(index))
+}
+
+/// Asks Windows how many names a file has. `None` for a whole-drive scan, which saw them all.
+pub(crate) fn link_counts(index: &Index) -> Option<&'static LinkCount<'static>> {
     let whole_drive = index.arena().root_path.parent().is_none();
-    if whole_drive { frees_together(index, items, None) } else { frees_together(index, items, Some(&ask)) }
+    (!whole_drive).then_some(&|file| crate::winfs::link_count(file).ok())
+}
+
+pub type LinkCount<'a> = dyn Fn(&Path) -> Option<u32> + Sync + 'a;
+
+/// What several groups of items free, settled in one pass over the scan. `frees_together` asks
+/// about one selection; this is for asking about hundreds at once.
+pub(crate) struct Groups {
+    /// Per group: what removing it alone gives back.
+    pub alone: Vec<u64>,
+    /// Shared files whose every name is in some group, but not all in the same one: the bytes,
+    /// and the groups that have to go together to free them.
+    pub spread: Vec<(u64, Vec<u32>)>,
+}
+
+/// Settles `count` groups. `items` says which group an item, and everything in it, is in; of
+/// an item inside another the inner one's own group counts. `link_count` is as in
+/// `frees_together`.
+pub(crate) fn settle(index: &Index, items: &[(NodeId, u32)], count: usize, link_count: Option<&LinkCount<'_>>) -> Groups {
+    let arena = index.arena();
+    let mut group_of = vec![NONE; arena.nodes.len()];
+    for &(item, group) in items {
+        group_of[item.0 as usize] = group;
+    }
+    let mut alone = vec![0u64; count];
+    let mut plain: Vec<u32> = Vec::new();
+    // A folder comes before everything in it.
+    for id in 0..arena.nodes.len() {
+        let node = &arena.nodes[id];
+        if group_of[id] == NONE && node.parent != NONE {
+            group_of[id] = group_of[node.parent as usize];
+        }
+        if group_of[id] == NONE || node.kind() != NodeKind::File || node.is_shared() || node.disk_size == 0 {
+            continue;
+        }
+        if link_count.is_some() { plain.push(id as u32) } else { alone[group_of[id] as usize] += node.disk_size }
+    }
+    let has_names = |id: u32, names: u32| link_count.is_none_or(|ask| ask(&arena.path(id)) == Some(names));
+    plain = plain.into_par_iter().filter(|&id| has_names(id, 1)).collect();
+    for id in plain {
+        alone[group_of[id as usize] as usize] += arena.nodes[id as usize].disk_size;
+    }
+    let shared: Vec<(u64, Vec<u32>)> = (0..arena.shared.len())
+        .into_par_iter()
+        .filter_map(|file| {
+            let names = arena.shared.names(file);
+            if names.iter().any(|&name| group_of[name as usize] == NONE) {
+                return None;
+            }
+            let mut groups: Vec<u32> = names.iter().map(|&name| group_of[name as usize]).collect();
+            groups.sort_unstable();
+            groups.dedup();
+            let bytes = shared_bytes(arena, file);
+            (bytes > 0 && has_names(names[0], names.len() as u32)).then_some((bytes, groups))
+        })
+        .collect();
+    let mut spread = Vec::new();
+    for (bytes, groups) in shared {
+        if let [one] = groups[..] { alone[one as usize] += bytes } else { spread.push((bytes, groups)) }
+    }
+    Groups { alone, spread }
 }
 
 /// A place the files of a row are also linked from.

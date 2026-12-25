@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::category::Category;
 use crate::index::{Index, Node, NodeId, NodeInfo, NodeKind};
+use crate::frees::link_counts;
+use crate::leftovers::{Project, projects};
 use crate::rules::Verdict;
 use crate::snapshot::{Grown, Snapshot, grew};
 
@@ -31,6 +33,13 @@ pub enum Scope {
     /// owner and text filters apply, to the row itself.
     #[serde(rename_all = "camelCase")]
     Untouched { min_size: u64, days: u32 },
+    /// The projects with Safe build output, what frees the most first, whatever sort is asked
+    /// for. With `idle_days`, only those not worked on for that long. Only the text filter
+    /// applies, to the project's name.
+    #[serde(rename_all = "camelCase")]
+    Projects { idle_days: Option<u32> },
+    /// The Safe build output of the project whose folder this is.
+    ProjectFolders { project: NodeId },
     /// The folders that gained the most since the earlier scan taken at that time, which
     /// `QueryEngine::compare_with` was given. Largest gain first, whatever sort is asked for.
     /// Only the category and text filters apply.
@@ -124,6 +133,7 @@ pub struct Query {
 pub enum Row {
     Item(NodeInfo),
     Grown(GrownRow),
+    Project(ProjectRow),
     /// For category, age-band and verdict groups the label is the key: the interface has the words.
     #[serde(rename_all = "camelCase")]
     Group { key: String, label: String, disk_size: u64, count: u64 },
@@ -141,6 +151,21 @@ pub struct GrownRow {
     pub gain: u64,
 }
 
+/// A project and what it could rebuild.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRow {
+    /// The project's own folder.
+    pub id: NodeId,
+    pub name: String,
+    pub path: String,
+    /// Its Safe build-output folders: their size, and what they free together.
+    pub folders: Vec<NodeId>,
+    pub size: u64,
+    pub frees: u64,
+    pub last_worked_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
@@ -155,6 +180,7 @@ enum Answer {
     Items(Vec<NodeId>),
     Groups(Vec<Row>),
     Grown(Vec<Grown>),
+    Projects(Vec<Project>),
 }
 
 /// Runs queries against one index and remembers the last full answer, so paging through it
@@ -220,6 +246,14 @@ impl QueryEngine {
                     let (info, path) = (index.info(grown.id)?, index.path(grown.id)?);
                     let path = path.to_string_lossy().into_owned();
                     Some(Row::Grown(GrownRow { info, path, then: grown.then, gain: grown.gain }))
+                };
+                Page { total: all.len(), rows: all.iter().skip(q.offset).take(limit).filter_map(row).collect() }
+            }
+            Answer::Projects(all) => {
+                let row = |project: &Project| {
+                    let path = index.path(project.root)?.to_string_lossy().into_owned();
+                    let Project { root: id, name, folders, size, frees, last_worked_ms } = project.clone();
+                    Some(Row::Project(ProjectRow { id, name, path, folders, size, frees, last_worked_ms }))
                 };
                 Page { total: all.len(), rows: all.iter().skip(q.offset).take(limit).filter_map(row).collect() }
             }
@@ -301,6 +335,21 @@ fn list(index: &Index, q: &Query, now_s: i64) -> Answer {
                     && node.kind() != NodeKind::Link
                     && node.disk_size >= *min_size
             })
+        }
+        Scope::Projects { idle_days } => {
+            let mut all = projects(index, link_counts(index));
+            all.retain(|project| {
+                let idle = idle_days.is_none_or(|days| {
+                    project.last_worked_ms.is_some_and(|worked| worked / 1000 <= now_s - days as i64 * 86_400)
+                });
+                idle && text.as_deref().is_none_or(|t| contains_lower(&project.name, t))
+            });
+            Answer::Projects(all)
+        }
+        Scope::ProjectFolders { project } => {
+            // The folders alone are needed here, not what they free.
+            let folders = projects(index, None).into_iter().find(|p| p.root == *project).map(|p| p.folders).unwrap_or_default();
+            topmost(index, q, text.as_deref(), &|id, _| folders.binary_search(&NodeId(id)).is_ok())
         }
         Scope::Grew { .. } => Answer::Grown(Vec::new()),
     }
@@ -633,6 +682,36 @@ mod tests {
         assert_eq!(rows(engine.run(&now, &Query { filter, ..grew.clone() }, NOW)), [films]);
         // An answer about another earlier scan is never given.
         assert_eq!(engine.run(&now, &query(Scope::Grew { since: 6 }), NOW).total, 0);
+    }
+
+    #[test]
+    fn projects_and_the_folders_of_one() {
+        let mut t = Tree::new(r"C:\", vec![]);
+        t.list(r"C:\", vec![dir("fresh", 0), dir("stale", 0)]);
+        for (path, ago) in [(r"C:\fresh", 5), (r"C:\stale", 200)] {
+            t.list(path, vec![old(file("package.json", 0, 1), ago, 900), dir(".git", 0), dir("node_modules", 0), dir(".next", 0)]);
+            t.list(&format!(r"{path}\node_modules"), vec![old(file("x.js", 0, 100 + ago as u64), 1, 1)]);
+            t.list(&format!(r"{path}\.next"), vec![old(file("y.js", 0, 10), 1, 1)]);
+        }
+        let i = t.finish_at(&[], NOW);
+        let rows = |idle_days: Option<u32>, text: Option<&str>| -> Vec<(String, u64, usize)> {
+            let filter = Filter { text: text.map(str::to_owned), ..Filter::default() };
+            run(&i, &Query { filter, ..query(Scope::Projects { idle_days }) })
+                .rows
+                .into_iter()
+                .map(|row| match row {
+                    Row::Project(row) => (row.path, row.frees, row.folders.len()),
+                    _ => panic!("expected a project"),
+                })
+                .collect()
+        };
+        let (fresh, stale) = ((r"C:\fresh".to_string(), 115, 2), (r"C:\stale".to_string(), 310, 2));
+        assert_eq!(rows(None, None), [stale.clone(), fresh.clone()]);
+        assert_eq!(rows(Some(182), None), [stale]);
+        assert_eq!(rows(None, Some("FRE")), [fresh]);
+        let inside = run(&i, &query(Scope::ProjectFolders { project: find(&i, r"C:\stale") }));
+        assert_eq!(names(&inside), ["node_modules", ".next"]);
+        assert_eq!(run(&i, &query(Scope::ProjectFolders { project: NodeId(9_999) })).total, 0);
     }
 
     /// Untouched for a year, 100 bytes or more.
