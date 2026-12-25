@@ -1379,6 +1379,16 @@ select:hover {
   overflow: hidden scroll;
 }
 
+/* For screen readers only. */
+.spoken {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 /* With no rows, what is said instead stands right under the headings. */
 .pane:has(.vlist.none) {
   grid-template-rows: auto auto auto 0 minmax(0, 1fr);

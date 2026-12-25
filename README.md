@@ -88,7 +88,7 @@ and used about 1 GB of memory. Other hardware will differ.
 | --- | --- |
 | **Biggest files** | The largest files anywhere |
 | **Safe to remove** | What a rule can prove is safe, largest saving first |
-| **What grew** | The folders that gained space since an earlier scan you pick |
+| **What grew** | The folders that gained 100 MB or more since an earlier scan you pick. A renamed or moved folder counts as grown |
 | **Large and untouched** | Big things in which nothing has changed for a long time |
 | **Project leftovers** | Per project, the folders its own tools make again, and when it was last worked on |
 | **Duplicates** | Files with exactly the same contents, compared when you ask for it |

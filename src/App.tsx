@@ -46,6 +46,8 @@ export default function App() {
   const [many, setMany] = useState<ProjectRow | CopiesRow | null>(null);
   const [minSize, setMinSize] = useState(FIRST_MIN_SIZE);
   const [goal, setGoal] = useState(false);
+  /** Windows is asking whether Memoger may start as administrator: nothing here can be used. */
+  const [asking, setAsking] = useState(false);
   const [about, setAbout] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [holding, setHolding] = useState(false);
@@ -111,7 +113,14 @@ export default function App() {
           {
             label: "Look as administrator…",
             disabled: busy || elevated,
-            onSelect: () => void api.lookAsAdministrator().catch(m.report),
+            onSelect: () => {
+              setAsking(true);
+              // After a yes this window closes, and stays as it is until then.
+              api.lookAsAdministrator().then(setAsking, (error) => {
+                setAsking(false);
+                m.report(error);
+              });
+            },
           },
           { label: "Exit", shortcut: "Alt+F4", onSelect: () => void api.closeWindow() },
         ],
@@ -181,7 +190,7 @@ export default function App() {
   };
 
   return (
-    <div className={elevated ? "window elevated" : "window"}>
+    <div className={elevated ? "window elevated" : "window"} inert={asking}>
       <TitleBar menus={menus} />
       {elevated && (
         <p className="look-only" role="note">

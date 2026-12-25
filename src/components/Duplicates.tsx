@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { countOf, formatBytes, formatCount, formatDate } from "../format";
 import type { CopiesRow, CopyRow, DuplicateProgress, DuplicatesFound, HeldList } from "../types";
 import { Pick } from "./ListControls";
@@ -40,6 +41,29 @@ export function DuplicateControls({ search, found }: { search: DuplicateSearch; 
   );
 }
 
+const unread = (last: DuplicatesFound) =>
+  last.unread > 0 && `${countOf(last.unread, "file")} could not be compared: in use, changed, or refused by Windows.`;
+
+/** Tells a screen reader when the search starts and what came of it, and catches the keyboard
+ *  focus when the button that had it goes away with the search. */
+export function SearchStatus({ search }: { search: DuplicateSearch }) {
+  const running = search.running !== null;
+  const before = useRef(running);
+  useEffect(() => {
+    if (before.current !== running && document.activeElement === document.body) {
+      document.querySelector<HTMLElement>(".vlist")?.focus();
+    }
+    before.current = running;
+  }, [running]);
+  const { last } = search;
+  const done = last && [`The search is done: ${countOf(last.sets, "set")} of files with the same contents.`, unread(last)];
+  return (
+    <p role="status" className="spoken">
+      {running ? "Searching for duplicates." : done?.filter(Boolean).join(" ")}
+    </p>
+  );
+}
+
 /** What stands under the list: how the search goes, or what it could not do. */
 export function DuplicatesNote({ search, found, filtered }: { search: DuplicateSearch; found: boolean; filtered: boolean }) {
   const { running, last } = search;
@@ -73,7 +97,7 @@ export function DuplicatesNote({ search, found, filtered }: { search: DuplicateS
   }
   const notes = [
     !found && (filtered ? "No set has that name." : `No two files of ${size(last?.minSize ?? search.minSize)} or more have the same contents.`),
-    last && last.unread > 0 && `${countOf(last.unread, "file")} could not be compared: in use, changed, or refused by Windows.`,
+    last && unread(last),
     last && last.datesMayMove > 0 && `Windows may have moved the "last opened" date of ${countOf(last.datesMayMove, "file")}.`,
   ].filter(Boolean);
   return notes.length ? <p className="empty">{notes.join(" ")}</p> : null;

@@ -357,3 +357,46 @@ fn one_name_of_a_linked_copy_is_not_the_copy() {
     assert_eq!(known.blocked(&i, &ids(&["a.bin", "again.bin", "b.bin"])).len(), 3);
     assert!(b.remove(&mut i, &known, &["a.bin", "b.bin"]).iter().all(moved));
 }
+
+/// Two copies, `a.bin` and `z.bin`; the second had another name when it was scanned.
+fn linked() -> (Bench, Index, Duplicates) {
+    let b = Bench::with(&["a.bin", "z.bin"]);
+    fs::hard_link(b.at("z.bin"), b.at("again.bin")).unwrap();
+    let i = b.scan();
+    let known = b.found(&i);
+    (b, i, known)
+}
+
+#[test]
+fn a_name_that_is_gone_or_replaced_does_not_stand_for_the_copy() {
+    for replaced in [false, true] {
+        for order in [["a.bin", "z.bin"], ["z.bin", "a.bin"]] {
+            let (b, mut i, known) = linked();
+            fs::remove_file(b.at("again.bin")).unwrap();
+            if replaced {
+                put(&b.at("again.bin"), 300 * KB, Some(7));
+            }
+            b.remove(&mut i, &known, &order);
+            assert!(b.at("a.bin").exists() || b.at("z.bin").exists(), "{order:?}, replaced: {replaced}");
+        }
+    }
+}
+
+#[test]
+fn the_last_name_stays_when_the_copies_go_one_removal_at_a_time() {
+    let (b, mut i, known) = linked();
+    assert!(b.remove(&mut i, &known, &["a.bin"]).iter().all(moved));
+    fs::remove_file(b.at("again.bin")).unwrap();
+    assert!(!b.remove(&mut i, &known, &["z.bin"]).iter().any(moved));
+    assert!(b.at("z.bin").exists());
+}
+
+#[test]
+fn a_copy_moved_away_frees_nothing_more() {
+    let b = Bench::with(&["a.bin", "b.bin", "c.bin"]);
+    let mut i = b.scan();
+    let known = b.found(&i);
+    let before = known.sets[0].frees(&i);
+    assert!(b.remove(&mut i, &known, &["a.bin"]).iter().all(moved));
+    assert_eq!(known.sets[0].frees(&i), before / 2);
+}

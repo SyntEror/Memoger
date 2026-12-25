@@ -62,7 +62,11 @@ export function GoalDialog({ scan, basket, held, onClose, onReview, onError }: P
       .finally(() => setBusy(false));
   };
 
-  const add = plan ? [...plan.add.map((item) => item.info.id), ...(withShared ? (plan.shared?.nodes ?? []) : [])] : [];
+  /** With the shared packages, once ticked. */
+  const extra = (withShared && plan?.shared) || { nodes: [], frees: 0 };
+  const safe = plan ? plan.add.length + extra.nodes.length : 0;
+  const short = plan ? Math.max(0, plan.short - extra.frees) : 0;
+  const add = plan ? [...plan.add.map((item) => item.info.id), ...extra.nodes] : [];
   return (
     <Dialog title="Free up space" onClose={onClose} initialFocus={field}>
       <form className="goal-form" onSubmit={work}>
@@ -93,17 +97,22 @@ export function GoalDialog({ scan, basket, held, onClose, onReview, onError }: P
           <section className="lines">
             <p role="status">
               {plan.listed > 0 && <>What is on the removal list already frees {formatBytes(plan.listed)}. </>}
-              {plan.add.length > 0 && (
+              {safe > 0 && (
                 <b>
                   {plan.listed > 0
-                    ? `With ${countOf(plan.add.length, "more Safe item")} it frees `
-                    : `${countOf(plan.add.length, "Safe item")} ${plan.add.length === 1 ? "frees" : "free"} `}
-                  {formatBytes(plan.total)}.{" "}
+                    ? `With ${countOf(safe, "more Safe item")} it frees `
+                    : `${countOf(safe, "Safe item")} ${safe === 1 ? "frees" : "free"} `}
+                  {formatBytes(plan.total + extra.frees)}.{" "}
                 </b>
               )}
-              {plan.short > 0 && (
+              {short > 0 && (
                 <>
-                  {plan.add.length ? "That is everything Safe, and" : "There is nothing Safe to add. That is"} <b>{formatBytes(plan.short)} short</b>.
+                  {plan.shared && !withShared
+                    ? "Without the shared packages below that is"
+                    : safe > 0
+                      ? "That is everything Safe, and"
+                      : "There is nothing Safe to add. That is"}{" "}
+                  <b>{formatBytes(short)} short</b>.
                 </>
               )}
             </p>

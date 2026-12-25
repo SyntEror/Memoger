@@ -105,9 +105,10 @@ pub struct Set {
 }
 
 impl Set {
-    /// What keeping one copy and removing the others gives back at most.
+    /// What keeping one copy and removing the others gives back at most. Copies moved away
+    /// earlier no longer count.
     pub fn frees(&self, index: &Index) -> u64 {
-        let bytes: Vec<u64> = self.copies.iter().map(|copy| copy.disk_size(index)).collect();
+        let bytes: Vec<u64> = self.copies.iter().filter(|copy| !copy.is_gone(index)).map(|copy| copy.disk_size(index)).collect();
         bytes.iter().sum::<u64>() - bytes.iter().min().copied().unwrap_or(0)
     }
 }
@@ -351,31 +352,29 @@ impl Duplicates {
         blocked
     }
 
-    /// Just before `item` moves, as one of `items`: of every set it takes a copy of, a copy
-    /// that stays is looked at on the disk. `Err` holds the words to show.
+    /// Just before `item` moves, as one of `items`: of every set it takes a name of, a name that
+    /// none of them takes is looked at on the disk. Names, not copies: another name of the same
+    /// file may be gone or be another file by now. `Err` holds the words to show.
     pub fn copy_stays(&self, index: &Index, items: &[NodeId], item: NodeId) -> Result<(), String> {
         let chosen: HashSet<NodeId> = items.iter().copied().collect();
         let going = index.path(item).and_then(|path| literal(&path).ok()?.canonicalize().ok());
         for set in &self.sets {
             let (mut takes, mut stay) = (false, Vec::new());
-            for copy in &set.copies {
-                match Self::takers_of(index, &chosen, copy) {
+            for (copy, &name) in set.copies.iter().flat_map(|copy| copy.names.iter().map(move |name| (copy, name))) {
+                match Self::takers(index, &chosen, name) {
                     Some(takers) => takes |= takers.contains(&item),
-                    None => stay.push(copy),
+                    None => stay.push((copy.modified, name)),
                 }
             }
-            let there = |copy: &&Copy| {
-                copy.names.iter().any(|&name| {
-                    let Some(path) = index.path(name).and_then(|path| literal(&path).ok()) else { return false };
-                    let same = symlink_metadata(&path).is_ok_and(|data| {
-                        is_on_disk(&data) && data.file_size() == set.size && data.last_write_time() == copy.modified
-                    });
-                    // Where it really is: a link on the way may lead into what is about to go.
-                    same && path.canonicalize().is_ok_and(|path| going.as_ref().is_none_or(|going| !path.starts_with(going)))
-                })
+            let there = |&(modified, name): &(u64, NodeId)| {
+                let Some(path) = index.path(name).and_then(|path| literal(&path).ok()) else { return false };
+                let same = symlink_metadata(&path)
+                    .is_ok_and(|data| is_on_disk(&data) && data.file_size() == set.size && data.last_write_time() == modified);
+                // Where it really is: a link on the way may lead into what is about to go.
+                same && path.canonicalize().is_ok_and(|path| going.as_ref().is_none_or(|going| !path.starts_with(going)))
             };
             if takes && !stay.iter().any(there) {
-                let path = stay.first().and_then(|copy| index.path(copy.names[0])).unwrap_or_default();
+                let path = stay.first().and_then(|&(_, name)| index.path(name)).unwrap_or_default();
                 return Err(format!(
                     "The copy that would stay, {}, is not there any more or has changed since it was compared. Scan again.",
                     path.display()

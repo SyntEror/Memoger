@@ -3,7 +3,7 @@ import * as api from "../api";
 import { formatBytes, formatCount, formatDate } from "../format";
 import { CATEGORY_LABEL, VERDICT_LABEL, type AgeBand, type Category, type CopiesRow, type Filter, type GroupBy, type ItemRef, type NodeKind, type ProjectRow, type Query, type Row, type Scope, type Sort, type Verdict } from "../types";
 import { GROUP_LABEL, inFixedOrder, ListControls, UNTOUCHED, VIEW_LABEL, type View } from "./ListControls";
-import { DuplicateControls, type DuplicateSearch, DuplicatesNote } from "./Duplicates";
+import { DuplicateControls, type DuplicateSearch, DuplicatesNote, SearchStatus } from "./Duplicates";
 import { EmptyView } from "./SmartViews";
 import { PickedMark, VerdictMark } from "./VerdictMark";
 import { VirtualList } from "./VirtualList";
@@ -589,9 +589,13 @@ export function ItemList(props: Props) {
         reveal={active}
         resetKey={book}
       />
-      {query.scope.kind === "duplicates" && <DuplicatesNote search={duplicates} found={total > 0} filtered={Boolean(query.filter.text)} />}
+      {query.scope.kind === "duplicates" && <SearchStatus search={duplicates} />}
+      {query.scope.kind === "duplicates" && (duplicates.running || book.answered) && <DuplicatesNote search={duplicates} found={total > 0} filtered={Boolean(query.filter.text)} />}
       {book.answered && total === 0 && query.scope.kind !== "duplicates" && (
         <EmptyView scope={query.scope} filtered={Boolean(query.filter.text || query.filter.category)} wholeDrive={wholeDrive} />
+      )}
+      {query.scope.kind === "grew" && total > 0 && (
+        <p className="empty">Gains of 100 MB or more. A folder that was renamed, moved or could not be read before counts as grown.</p>
       )}
       {query.scope.kind === "grew" && notSaved && (
         <p className="empty">This scan could not be saved, so a later one cannot be compared with it. {notSaved}</p>

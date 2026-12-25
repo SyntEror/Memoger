@@ -81,7 +81,7 @@ export function EmptyView({ scope, filtered, wholeDrive }: { scope: Scope; filte
   } else if (filtered) {
     // the filter is the likelier reason
   } else if (scope.kind === "grew") {
-    text = "No folder grew since that scan. Folders under 10 MB are not compared.";
+    text = "No folder gained 100 MB or more since that scan.";
   } else if (scope.kind === "untouched") {
     text = "Nothing this large has been left alone for that long. Try a smaller size or a shorter time.";
   } else if (scope.kind === "projects") {

@@ -266,7 +266,7 @@ pub fn find_duplicates(
 
 /// Starts the app again as administrator with `start`, which asks Windows and says whether the
 /// owner agreed. On `true` this window is to close. Nothing that reads or changes the drive runs
-/// meanwhile, so nothing is cut off by the closing.
+/// meanwhile, and after a yes nothing starts any more, so nothing is cut off by the closing.
 pub fn look_as_administrator(state: &AppState, start: impl FnOnce() -> std::io::Result<bool>) -> Result<bool, AppError> {
     if state.elevated {
         return Err(AppError::Elevated);
@@ -274,9 +274,14 @@ pub fn look_as_administrator(state: &AppState, start: impl FnOnce() -> std::io::
     if state.scanning.swap(true, Ordering::SeqCst) {
         return Err(AppError::ScanRunning);
     }
-    let _running = Running(&state.scanning);
-    let _holding = state.lock_holding();
-    start().map_err(|error| AppError::Io { message: error.to_string() })
+    let running = Running(&state.scanning);
+    let holding = state.lock_holding();
+    let agreed = start().map_err(|error| AppError::Io { message: error.to_string() })?;
+    if agreed {
+        // Held until the process ends.
+        std::mem::forget((running, holding));
+    }
+    Ok(agreed)
 }
 
 /// Drops what the searches found, and with it the rule that the last copy stays.
@@ -1026,7 +1031,6 @@ mod tests {
         assert!(!asked.unwrap());
         assert!(!state.scanning.load(Ordering::SeqCst));
         assert_eq!(get_summary(state).unwrap().scan, r.scan);
-        assert!(look_as_administrator(state, || Ok(true)).unwrap());
         assert!(matches!(look_as_administrator(state, || Err(std::io::Error::other("no"))), Err(AppError::Io { .. })));
 
         let never = || -> std::io::Result<bool> { panic!("asked") };
@@ -1036,6 +1040,11 @@ mod tests {
         r.state.elevated = true;
         assert!(matches!(look_as_administrator(&r.state, never), Err(AppError::Elevated)));
         assert!(list_held(&r.state).elevated);
+        r.state.elevated = false;
+        // After a yes the window is about to close: nothing may start any more.
+        assert!(look_as_administrator(&r.state, || Ok(true)).unwrap());
+        assert!(r.state.scanning.load(Ordering::SeqCst));
+        assert!(r.state.holding.try_lock().is_err());
     }
 
     #[test]

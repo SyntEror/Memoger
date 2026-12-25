@@ -141,6 +141,18 @@ it("shows how far it is, leaves the other views usable, and can be cancelled", a
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it("tells a screen reader what the search came to, and keeps the keyboard in the list", async () => {
+  let finish!: (found: DuplicatesFound) => void;
+  mocked.findDuplicates.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+  await openDuplicates();
+  await userEvent.click((await screen.findAllByRole("button", { name: "Find duplicates" }))[0]);
+  screen.getByText("Searching for duplicates.");
+  (await screen.findByRole("button", { name: "Cancel the search" })).focus();
+  await act(async () => finish({ sets: 0, unread: 2, datesMayMove: 0 }));
+  await screen.findByText(/^The search is done: 0 sets of files with the same contents\. 2 files could not be compared/);
+  expect(document.activeElement).toBe(screen.getByRole("listbox"));
+});
+
 it("ticks nothing to begin with, and the last copy cannot be ticked", async () => {
   await find(copy(1, "a.mov"), copy(2, "b.mov"), copy(3, "c.mov"));
   for (const name of ["a.mov", "b.mov", "c.mov"]) expect(box(name).checked).toBe(false);
@@ -246,6 +258,7 @@ it("says how much is short, offers shared packages unticked, and never adds what
   expect(shared.checked).toBe(false);
   within(dialog).getByRole("button", { name: "Add 2 items and review" });
   await userEvent.click(shared);
+  within(dialog).getByText("4.0 GB short"); // the shared ones count once they are ticked
   await userEvent.click(within(dialog).getByRole("button", { name: "Add 4 items and review" }));
   await waitFor(() => expect(mocked.reviewRemoval).toHaveBeenCalledWith(1, [11, 12, 21, 22]));
 });

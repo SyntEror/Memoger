@@ -89,7 +89,8 @@ pub struct Grown {
 }
 
 /// The folders that gained 100 MB or more since `old`, largest gain first. A folder inside that
-/// explains 80% or more of the gain is listed instead of the one around it. The drive itself is
+/// explains 80% or more of the gain is listed instead of the one around it, and so is whatever
+/// else in there gained that much. The drive itself is
 /// never listed.
 pub fn grew(index: &Index, old: &Snapshot) -> Vec<Grown> {
     let mut before: HashMap<(u32, String), (u32, u64)> = HashMap::new();
@@ -113,11 +114,9 @@ pub fn grew(index: &Index, old: &Snapshot) -> Vec<Grown> {
     let mut walk = within(index.root(), Some(0));
     while let Some((was, folder, gain)) = walk.pop() {
         let mut inside = within(folder.id, was);
-        if gain >= GAIN as i128 {
-            inside.retain(|(_, _, part)| part * 10 >= gain * 8);
-            if inside.is_empty() {
-                grown.push(folder);
-            }
+        if gain >= GAIN as i128 && !inside.iter().any(|(_, _, part)| part * 10 >= gain * 8) {
+            grown.push(folder);
+            inside.clear();
         }
         walk.extend(inside);
     }
@@ -236,6 +235,12 @@ mod tests {
     fn growth_is_listed_at_the_inner_folder_that_explains_it() {
         let rows = grown(&[(r"a\b\c", 50), (r"a\d", 20)], &[(r"a\b\c", 450), (r"a\d", 60)]);
         assert_eq!(rows, [(r"C:\a\b\c".to_string(), Some(50), 400)]);
+    }
+
+    #[test]
+    fn what_else_grew_beside_the_folder_that_explains_most_is_listed_too() {
+        let rows = grown(&[(r"a\b", 1000), (r"a\c", 1000)], &[(r"a\b", 86_000), (r"a\c", 16_000)]);
+        assert_eq!(rows, [(r"C:\a\b".to_string(), Some(1000), 85_000), (r"C:\a\c".to_string(), Some(1000), 15_000)]);
     }
 
     #[test]

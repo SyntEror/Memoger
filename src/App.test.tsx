@@ -221,12 +221,17 @@ it("keeps the web view's own right-click menu off the title bar", () => {
 
 it("offers to look as administrator, and declining leaves everything as it was", async () => {
   mocked.getSummary.mockResolvedValue(summary());
-  mocked.lookAsAdministrator.mockResolvedValue(false);
-  render(<App />);
+  let answer!: (agreed: boolean) => void;
+  mocked.lookAsAdministrator.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  const { container } = render(<App />);
   await screen.findByRole("group", { name: "Used space check" });
   expect(screen.queryByRole("note")).toBeNull();
   await userEvent.click(within(await openMenu("File")).getByRole("menuitem", { name: "Look as administrator…" }));
   expect(mocked.lookAsAdministrator).toHaveBeenCalledOnce();
+  const window = container.querySelector(".window")!;
+  expect(window.hasAttribute("inert")).toBe(true); // while Windows asks, nothing here can be used
+  await act(async () => answer(false));
+  expect(window.hasAttribute("inert")).toBe(false);
   expect(screen.queryByRole("alert")).toBeNull();
   screen.getByRole("group", { name: "Used space check" });
   expect(mocked.closeWindow).not.toHaveBeenCalled();
