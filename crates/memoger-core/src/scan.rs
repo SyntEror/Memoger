@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::index::{Index, IndexBuilder, Inherited, NodeId, Totals};
 use crate::rules::is_cache_tag;
-use crate::winfs::{RawEntry, read_dir_raw};
+use crate::winfs::{NOT_ON_DISK, RawEntry, read_dir_raw};
 use crate::zone::Classifier;
 
 pub struct ScanOptions {
@@ -34,9 +34,6 @@ impl Default for ScanOptions {
         }
     }
 }
-
-/// A file whose bytes are not on this disk: opening it would download it.
-const NOT_ON_DISK: u32 = 0x1000 | 0x4_0000 | 0x40_0000; // OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
 
 /// True when the folder holds a CACHEDIR.TAG file that starts with the standard signature.
 /// These 43 bytes are the only file content the scanner ever reads.

@@ -6,10 +6,14 @@
 //! not opened (which also keeps OneDrive from downloading anything). The exceptions are
 //! [`packed_size`], which asks Windows for the size of a file the listing reports as empty,
 //! and [`link_count`], which opens a file for its attributes only. Neither reads contents.
+//! [`open_quietly`] is the one way to a file's contents, for the duplicate search.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
@@ -26,11 +30,13 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FileIdBothDirectoryInfo,
     GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, SetFileTime,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -154,6 +160,28 @@ pub fn read_dir_raw(dir: &Path) -> io::Result<Vec<RawEntry>> {
         }
     }
     Ok(out)
+}
+
+/// A file whose bytes are not on this disk: opening it would download it.
+/// (OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS.)
+pub(crate) const NOT_ON_DISK: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+
+/// Opens a file for reading so that reading it does not move its "last opened" date, and says
+/// whether Windows agreed to that. It asks for permission to change the dates, because that is
+/// what telling Windows to leave them alone takes; no date is ever set. Refused that, the file
+/// is opened like any other. A file that is only in the cloud is not fetched.
+pub fn open_quietly(file: &Path) -> io::Result<(File, bool)> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    let path = literal(file)?;
+    let mut options = File::options();
+    options.read(true).custom_flags((FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN).0);
+    let quiet = options.clone().access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES.0).open(&path);
+    let Ok(quiet) = quiet else { return Ok((options.open(&path)?, false)) };
+    // All ones: operations through this handle leave the date as it is.
+    let leave = FILETIME { dwLowDateTime: u32::MAX, dwHighDateTime: u32::MAX };
+    // SAFETY: the handle is open for as long as `quiet` lives, and `leave` through the call.
+    let agreed = unsafe { SetFileTime(HANDLE(quiet.as_raw_handle()), None, Some(&leave), None) }.is_ok();
+    Ok((quiet, agreed))
 }
 
 /// A file this small can live inside its own record in the file table and occupy no clusters.
@@ -352,7 +380,7 @@ fn plain(target: PathBuf) -> PathBuf {
 }
 
 /// Windows file time (100 ns ticks since 1601) to Unix milliseconds.
-fn unix_ms(file_time: i64) -> i64 {
+pub(crate) fn unix_ms(file_time: i64) -> i64 {
     (file_time - 116_444_736_000_000_000) / 10_000
 }
 

@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
+use crate::duplicates::Duplicates;
 use crate::explain::explain;
 use crate::frees::frees_on_disk;
 use crate::holding::{HoldError, Holding, NewItem};
@@ -85,24 +86,33 @@ pub fn recheck(index: &Index, id: NodeId, classifier: &Classifier, now_ms: i64) 
 
 /// Checks each item again and moves it into `holding_for(its path)`. An item is taken before
 /// anything inside it; what is inside one that moved is `Refused` as already included. A moved
-/// item is marked gone.
+/// item is marked gone. With `known` duplicates, items that together would take the last copy of
+/// a set are refused, and the copy that stays is looked at just before another one moves.
 pub fn remove(
     index: &mut Index,
     items: &[NodeId],
     classifier: &Classifier,
     holding_for: &dyn Fn(&Path) -> Holding,
     now_ms: i64,
+    known: Option<&Duplicates>,
     on_done: &mut dyn FnMut(NodeId, &Outcome),
 ) -> Vec<(NodeId, Outcome)> {
     let mut items = items.to_vec();
     // A folder's id is lower than that of anything inside it.
     items.sort_unstable();
     items.dedup();
+    let blocked = known.map(|known| known.blocked(index, &items)).unwrap_or_default();
     let mut done: Vec<(NodeId, Outcome)> = Vec::new();
-    for id in items {
+    for &id in &items {
         let outcome = match moved_around(index, id, &done) {
             Some(name) => Outcome::Refused { why: format!("Already included with {name}.") },
-            None => remove_one(index, id, classifier, holding_for, now_ms),
+            None => match blocked.get(&id) {
+                Some(why) => Outcome::Refused { why: why.clone() },
+                None => {
+                    let copy_stays = |index: &Index| known.map_or(Ok(()), |known| known.copy_stays(index, &items, id));
+                    remove_one(index, id, classifier, holding_for, now_ms, &copy_stays)
+                }
+            },
         };
         on_done(id, &outcome);
         done.push((id, outcome));
@@ -129,6 +139,7 @@ fn remove_one(
     classifier: &Classifier,
     holding_for: &dyn Fn(&Path) -> Holding,
     now_ms: i64,
+    copy_stays: &dyn Fn(&Index) -> Result<(), String>,
 ) -> Outcome {
     let refused = |why: String| Outcome::Refused { why };
     let (Some(info), Some(path), Some(explained)) = (index.info(id), index.path(id), explain(index, id)) else {
@@ -137,7 +148,7 @@ fn remove_one(
     if let Some(why) = explained.cannot_remove {
         return refused(why);
     }
-    if let Err(why) = recheck(index, id, classifier, now_ms) {
+    if let Err(why) = recheck(index, id, classifier, now_ms).and_then(|()| copy_stays(index)) {
         return refused(why);
     }
     let item = NewItem {

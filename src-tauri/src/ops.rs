@@ -234,7 +234,7 @@ pub fn remove_items(
         Outcome::Refused { why } => RemovalResult::Refused { node: id.0, why },
     };
     let holding_for = |_: &std::path::Path| Holding::at(folder.clone());
-    let done = remove(&mut loaded.index, &items, &classifier, &holding_for, now_ms(), &mut |id, outcome| {
+    let done = remove(&mut loaded.index, &items, &classifier, &holding_for, now_ms(), None, &mut |id, outcome| {
         on_done(result(id, outcome))
     });
     for (id, outcome) in &done {

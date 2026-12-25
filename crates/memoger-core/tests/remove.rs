@@ -75,7 +75,7 @@ impl Bench {
     fn remove_with(&self, index: &mut Index, below: &[&str], classifier: &Classifier) -> Vec<Outcome> {
         let items: Vec<NodeId> = below.iter().map(|path| self.id(index, path)).collect();
         let mut told = Vec::new();
-        let done = remove(index, &items, classifier, &|_| self.holding(), now(), &mut |id, outcome| told.push((id, outcome.clone())));
+        let done = remove(index, &items, classifier, &|_| self.holding(), now(), None, &mut |id, outcome| told.push((id, outcome.clone())));
         assert_eq!(told, done, "each result is told as it happens");
         done.into_iter().map(|(_, outcome)| outcome).collect()
     }
@@ -233,7 +233,7 @@ fn an_item_that_is_gone_is_refused() {
     assert_eq!(b.remove(&mut i, &["app/src"]), refused(NOT_THERE));
     std::fs::remove_dir_all(b.at("app")).unwrap();
     assert_eq!(b.remove(&mut i, &["app/node_modules/x"]), refused(NOT_THERE));
-    let nobody = remove(&mut i, &[NodeId(9_999)], &zones(&[]), &|_| b.holding(), now(), &mut |_, _| {});
+    let nobody = remove(&mut i, &[NodeId(9_999)], &zones(&[]), &|_| b.holding(), now(), None, &mut |_, _| {});
     assert_eq!(nobody, [(NodeId(9_999), Outcome::Refused { why: NOT_THERE.into() })]);
 }
 

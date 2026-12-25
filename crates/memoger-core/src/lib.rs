@@ -19,3 +19,4 @@ pub mod remove;
 pub mod snapshot;
 pub mod leftovers;
 pub mod goal;
+pub mod duplicates;
