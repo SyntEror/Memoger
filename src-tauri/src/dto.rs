@@ -54,6 +54,10 @@ pub struct Summary {
     pub stale: bool,
     /// The app runs as administrator, so removal is off.
     pub elevated: bool,
+    /// When the saved scans this one can be compared with were taken, newest first.
+    pub earlier: Vec<i64>,
+    /// Why this scan could not be saved for a later comparison.
+    pub not_saved: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

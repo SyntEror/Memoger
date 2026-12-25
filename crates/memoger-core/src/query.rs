@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::category::Category;
 use crate::index::{Index, Node, NodeId, NodeInfo, NodeKind};
 use crate::rules::Verdict;
+use crate::snapshot::{Grown, Snapshot, grew};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -24,6 +25,11 @@ pub enum Scope {
     /// scan root, which is never listed itself. The category, owner and text filters apply, to
     /// the row itself.
     Roots { verdict: Verdict },
+    /// The folders that gained the most since the earlier scan taken at that time, which
+    /// `QueryEngine::compare_with` was given. Largest gain first, whatever sort is asked for.
+    /// Only the category and text filters apply.
+    #[serde(rename_all = "camelCase")]
+    Grew { since: i64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,9 +117,22 @@ pub struct Query {
 #[serde(tag = "row", rename_all = "camelCase")]
 pub enum Row {
     Item(NodeInfo),
+    Grown(GrownRow),
     /// For category, age-band and verdict groups the label is the key: the interface has the words.
     #[serde(rename_all = "camelCase")]
     Group { key: String, label: String, disk_size: u64, count: u64 },
+}
+
+/// A folder that takes more space than it did.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrownRow {
+    #[serde(flatten)]
+    pub info: NodeInfo,
+    pub path: String,
+    /// `None` when it was not there, or was under 10 MB.
+    pub then: Option<u64>,
+    pub gain: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +148,7 @@ const MAX_LIMIT: usize = 500;
 enum Answer {
     Items(Vec<NodeId>),
     Groups(Vec<Row>),
+    Grown(Vec<Grown>),
 }
 
 /// Runs queries against one index and remembers the last full answer, so paging through it
@@ -138,6 +158,8 @@ pub struct QueryEngine {
     /// The last query, without its offset and limit but with how often the index had been
     /// marked, and its whole answer.
     last: Option<((Scope, Filter, Sort, bool, u32), Answer)>,
+    /// The earlier scan the drive is compared with.
+    earlier: Option<Snapshot>,
 }
 
 impl QueryEngine {
@@ -145,11 +167,21 @@ impl QueryEngine {
         Self::default()
     }
 
+    /// The scan "What grew" looks back at from now on.
+    pub fn compare_with(&mut self, earlier: Snapshot) {
+        self.earlier = Some(earlier);
+    }
+
+    /// Whether the scan taken at that time is the one it looks back at.
+    pub fn compares_with(&self, at_ms: i64) -> bool {
+        self.earlier.as_ref().is_some_and(|earlier| earlier.of.at_ms == at_ms)
+    }
+
     /// `now_ms` is today, for the age bands.
     pub fn run(&mut self, index: &Index, q: &Query, now_ms: i64) -> Page {
         let key = (q.scope.clone(), q.filter.clone(), q.sort, q.descending, index.times_marked());
         if self.last.as_ref().map(|(k, _)| k) != Some(&key) {
-            let answer = answer(index, q, now_ms / 1000);
+            let answer = self.answer(index, q, now_ms / 1000);
             self.last = Some((key, answer));
         }
         let limit = q.limit.min(MAX_LIMIT);
@@ -177,12 +209,42 @@ impl QueryEngine {
                     .collect();
                 Page { total: ids.len(), rows }
             }
+            Answer::Grown(all) => {
+                let row = |grown: &Grown| {
+                    let (info, path) = (index.info(grown.id)?, index.path(grown.id)?);
+                    let path = path.to_string_lossy().into_owned();
+                    Some(Row::Grown(GrownRow { info, path, then: grown.then, gain: grown.gain }))
+                };
+                Page { total: all.len(), rows: all.iter().skip(q.offset).take(limit).filter_map(row).collect() }
+            }
+        }
+    }
+
+    fn answer(&self, index: &Index, q: &Query, now_s: i64) -> Answer {
+        match q.scope {
+            Scope::Grew { since } => {
+                let earlier = self.earlier.as_ref().filter(|earlier| earlier.of.at_ms == since);
+                let mut grown = earlier.map(|earlier| grew(index, earlier)).unwrap_or_default();
+                let text = search_text(&q.filter);
+                grown.retain(|grown| {
+                    let node = &index.nodes()[grown.id.0 as usize];
+                    q.filter.category.is_none_or(|c| node.category() == c)
+                        && text.as_deref().is_none_or(|t| contains_lower(index.name(grown.id), t))
+                });
+                Answer::Grown(grown)
+            }
+            _ => list(index, q, now_s),
         }
     }
 }
 
-fn answer(index: &Index, q: &Query, now_s: i64) -> Answer {
-    let text = q.filter.text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_lowercase);
+fn search_text(filter: &Filter) -> Option<String> {
+    filter.text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_lowercase)
+}
+
+/// The answers that need nothing but the scan.
+fn list(index: &Index, q: &Query, now_s: i64) -> Answer {
+    let text = search_text(&q.filter);
     match &q.scope {
         Scope::Children { parent } => {
             let category = q.filter.category;
@@ -242,6 +304,7 @@ fn answer(index: &Index, q: &Query, now_s: i64) -> Answer {
             sort_items(index, &mut ids, q.sort, q.descending, &|id: NodeId| nodes[id.0 as usize].disk_size);
             Answer::Items(ids)
         }
+        Scope::Grew { .. } => Answer::Grown(Vec::new()),
     }
 }
 
@@ -475,7 +538,7 @@ mod tests {
             .iter()
             .map(|row| match row {
                 Row::Item(info) => (info.name.clone(), info.disk_size),
-                Row::Group { .. } => panic!("expected an item row"),
+                _ => panic!("expected an item row"),
             })
             .collect()
     }
@@ -487,7 +550,7 @@ mod tests {
             .iter()
             .map(|row| match row {
                 Row::Group { key, disk_size, count, .. } => (key.clone(), *disk_size, *count),
-                Row::Item(_) => panic!("expected a group row"),
+                _ => panic!("expected a group row"),
             })
             .collect();
         out.sort();
@@ -496,6 +559,43 @@ mod tests {
 
     fn names(page: &Page) -> Vec<String> {
         items(page).into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn what_grew_is_answered_from_the_scan_it_is_given() {
+        use crate::snapshot::{Snapshot, Taken};
+        const MB: u64 = 1 << 20;
+        let scan = |video: u64, picture: u64| {
+            let mut t = Tree::new(r"C:\", vec![]);
+            t.list(r"C:\", vec![dir("films", 0), dir("photos", 0)]);
+            t.list(r"C:\films", vec![file("a.mp4", 0, video * MB)]);
+            t.list(r"C:\photos", vec![file("b.png", 0, picture * MB)]);
+            t.finish(&[])
+        };
+        let taken = Taken { at_ms: 5, letter: 'C', label: String::new(), total: 1, elevated: false };
+        let now = scan(500, 400);
+        let mut engine = QueryEngine::new();
+        assert!(!engine.compares_with(5));
+        engine.compare_with(Snapshot::of(&scan(100, 200), taken));
+        assert!(engine.compares_with(5));
+        let grew = query(Scope::Grew { since: 5 });
+        let rows = |page: Page| -> Vec<(String, Option<u64>, u64)> {
+            page.rows
+                .into_iter()
+                .map(|row| match row {
+                    Row::Grown(row) => (row.path, row.then.map(|then| then / MB), row.gain / MB),
+                    _ => panic!("expected a folder that grew"),
+                })
+                .collect()
+        };
+        let films = (r"C:\films".to_string(), Some(100), 400);
+        let page = engine.run(&now, &grew, NOW);
+        assert_eq!(page.total, 2);
+        assert_eq!(rows(page), [films.clone(), (r"C:\photos".to_string(), Some(200), 200)]);
+        let filter = Filter { text: Some("FILM".into()), category: Some(Category::Videos), ..Filter::default() };
+        assert_eq!(rows(engine.run(&now, &Query { filter, ..grew.clone() }, NOW)), [films]);
+        // An answer about another earlier scan is never given.
+        assert_eq!(engine.run(&now, &query(Scope::Grew { since: 6 }), NOW).total, 0);
     }
 
     #[test]

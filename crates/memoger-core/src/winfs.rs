@@ -13,7 +13,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree, NO_ERROR,
+    CloseHandle, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, NO_ERROR,
+    SYSTEMTIME,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
@@ -32,6 +33,7 @@ use windows::Win32::Storage::FileSystem::{
     MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// One entry of a directory listing, as Windows reports it.
@@ -352,6 +354,19 @@ fn plain(target: PathBuf) -> PathBuf {
 /// Windows file time (100 ns ticks since 1601) to Unix milliseconds.
 fn unix_ms(file_time: i64) -> i64 {
     (file_time - 116_444_736_000_000_000) / 10_000
+}
+
+/// The date on this PC's calendar at a moment: "2026-12-23".
+pub fn local_day(unix_ms: i64) -> io::Result<String> {
+    let ticks = (unix_ms * 10_000 + 116_444_736_000_000_000) as u64;
+    let time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: every pointer is to a value that lives through the call.
+    unsafe {
+        FileTimeToSystemTime(&time, &mut utc).map_err(win32)?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).map_err(win32)?;
+    }
+    Ok(format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay))
 }
 
 fn wide(path: &Path) -> Vec<u16> {

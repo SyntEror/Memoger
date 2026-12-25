@@ -9,17 +9,18 @@ use memoger_core::explain::explain;
 use memoger_core::frees::frees_on_disk;
 use memoger_core::holding::{HoldError, Holding};
 use memoger_core::index::{Index, NodeId, NodeKind};
-use memoger_core::query::{Page, Query};
+use memoger_core::query::{Page, Query, Scope};
 use memoger_core::remove::{Outcome, remove};
 use memoger_core::rules::{Place, Verdict};
 use memoger_core::scan::{ScanError, ScanOptions, scan};
+use memoger_core::snapshot::{self, Snapshot, Taken};
 use memoger_core::volume::{Drive, fixed_ntfs_drives, reconcile};
 
 use crate::dto::{
     AppError, EmptyResult, HeldEntry, HeldList, HeldRef, ItemDetail, ItemRef, RemovalLine, RemovalResult, RemovalReview,
     RestoreResult, ScanProgress, ScanRoot, Summary,
 };
-use crate::state::{AppState, Loaded};
+use crate::state::{AppState, History, Loaded};
 
 pub fn list_drives() -> Vec<Drive> {
     fixed_ntfs_drives()
@@ -60,13 +61,11 @@ pub fn start_scan(
     let _running = Running(&state.scanning);
     state.cancel.store(false, Ordering::SeqCst);
 
-    let (path, whole_drive, above) = match root {
+    let (path, drive, above) = match root {
         ScanRoot::Drive { letter } => {
             let letter = letter.to_ascii_uppercase();
-            if !fixed_ntfs_drives().iter().any(|drive| drive.letter == letter) {
-                return Err(AppError::NotFound);
-            }
-            (PathBuf::from(format!("{letter}:\\")), true, None)
+            let drive = fixed_ntfs_drives().into_iter().find(|drive| drive.letter == letter).ok_or(AppError::NotFound)?;
+            (PathBuf::from(format!("{letter}:\\")), Some(drive), None)
         }
         ScanRoot::Folder { item } => {
             let mut guard = state.lock();
@@ -76,7 +75,7 @@ pub fn start_scan(
                 return Err(AppError::NotAFolder);
             }
             // The folders above (and any project file in them) are out of the new scan's sight.
-            (loaded.index.path(info.id).ok_or(AppError::NotFound)?, false, loaded.index.inherited(info.id))
+            (loaded.index.path(info.id).ok_or(AppError::NotFound)?, None, loaded.index.inherited(info.id))
         }
     };
 
@@ -99,7 +98,17 @@ pub fn start_scan(
         ScanError::Cancelled => AppError::Cancelled,
         ScanError::RootUnreadable(error) => AppError::Io { message: error.to_string() },
     })?;
-    Ok(state.load(index, path, whole_drive))
+    let history = drive.as_ref().map(|drive| remember(state, &index, drive, now_ms())).unwrap_or_default();
+    Ok(state.load_with(index, path, drive.is_some(), history))
+}
+
+/// Saves a scan of a whole drive, and looks up which earlier ones it can be compared with. A
+/// scan that cannot be saved is still a scan: that is told, and nothing else fails.
+fn remember(state: &AppState, index: &Index, drive: &Drive, at_ms: i64) -> History {
+    let Some(dir) = &state.scans else { return History::default() };
+    let taken = Taken { at_ms, letter: drive.letter, label: drive.label.clone(), total: drive.total, elevated: state.elevated };
+    let not_saved = snapshot::save(dir, &Snapshot::of(index, taken.clone())).err().map(|error| error.to_string());
+    History { earlier: snapshot::earlier(dir, &taken), taken: Some(taken), not_saved }
 }
 
 pub fn cancel_scan(state: &AppState) {
@@ -127,12 +136,22 @@ pub fn get_summary(state: &AppState) -> Result<Summary, AppError> {
         last_access_recorded: loaded.last_access_recorded,
         stale: loaded.stale,
         elevated: state.elevated,
+        earlier: loaded.history.earlier.clone(),
+        not_saved: loaded.history.not_saved.clone(),
     })
 }
 
 pub fn query_rows(state: &AppState, scan: u32, query: Query) -> Result<Page, AppError> {
     let mut guard = state.lock();
     let loaded = current(&mut guard, scan)?;
+    if let Scope::Grew { since } = query.scope {
+        if !loaded.engine.compares_with(since) {
+            // Only a scan the summary offered; the file may be gone since.
+            let offered = loaded.history.taken.as_ref().filter(|_| loaded.history.earlier.contains(&since));
+            let earlier = offered.zip(state.scans.as_ref()).and_then(|(now, dir)| snapshot::load(dir, now, since));
+            loaded.engine.compare_with(earlier.ok_or(AppError::NotFound)?);
+        }
+    }
     Ok(loaded.engine.run(&loaded.index, &query, now_ms()))
 }
 
@@ -566,6 +585,52 @@ mod tests {
         let summary = get_summary(&s).unwrap();
         assert!(summary.reconciliation.is_none());
         assert_eq!(summary.unreadable, vec![r"C:\locked".to_string()]);
+    }
+
+    /// A whole-drive scan of the sample drive, kept in `dir` as taken at `at_ms`.
+    fn remembered(dir: &std::path::Path, at_ms: i64) -> (AppState, u32) {
+        let state = AppState::saving_in(Some(dir.join("scans")));
+        let drive = Drive { letter: 'C', label: "Main".into(), total: 1000, free: 1 };
+        let index = sample_index(NOW);
+        let history = remember(&state, &index, &drive, at_ms);
+        let scan = state.load_with(index, r"C:\".into(), true, history);
+        (state, scan)
+    }
+
+    #[test]
+    fn a_whole_drive_scan_is_kept_and_later_ones_can_look_back_at_it() {
+        const DAY: i64 = 86_400_000;
+        let t = tempfile::tempdir().unwrap();
+        let (first, scan) = remembered(t.path(), NOW);
+        let summary = get_summary(&first).unwrap();
+        assert_eq!((summary.earlier, summary.not_saved), (vec![], None));
+        let grew = |since| Query { scope: Scope::Grew { since }, ..files_query() };
+        assert!(matches!(query_rows(&first, scan, grew(NOW)), Err(AppError::NotFound)), "not with itself");
+
+        let (second, scan) = remembered(t.path(), NOW + DAY);
+        assert_eq!(get_summary(&second).unwrap().earlier, vec![NOW]);
+        assert_eq!(query_rows(&second, scan, grew(NOW)).unwrap().total, 0, "nothing grew");
+        assert!(matches!(query_rows(&second, scan, grew(NOW - DAY)), Err(AppError::NotFound)));
+    }
+
+    #[test]
+    fn a_scan_that_cannot_be_kept_is_a_notice_and_still_loads() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("scans"), "a file, not a folder").unwrap();
+        let (state, scan) = remembered(t.path(), NOW);
+        assert!(get_summary(&state).unwrap().not_saved.is_some());
+        assert_eq!(query_rows(&state, scan, files_query()).unwrap().total, 5);
+    }
+
+    #[test]
+    fn a_scan_of_one_folder_is_not_kept() {
+        let (_t, mut state, first) = real_scan();
+        let dir = tempfile::tempdir().unwrap();
+        state.scans = Some(dir.path().join("scans"));
+        start_scan(&state, ScanRoot::Folder { item: child(&state, first, "sub") }, &mut quiet()).unwrap();
+        let summary = get_summary(&state).unwrap();
+        assert_eq!((summary.earlier, summary.not_saved), (vec![], None));
+        assert!(!dir.path().join("scans").exists());
     }
 
     #[test]
