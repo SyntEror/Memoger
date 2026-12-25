@@ -439,7 +439,7 @@ export function ItemList(props: Props) {
               {row.name} <span className="quiet">{row.path}</span>
             </span>
           </span>
-          <span className="fig cell-free">{row.then === null ? <span className="quiet">new</span> : formatBytes(row.then)}</span>
+          <span className="fig cell-free">{row.then === null ? <span className="quiet">&lt;10 MB</span> : formatBytes(row.then)}</span>
           <span className="fig cell-free">{formatBytes(row.diskSize)}</span>
           <span>
             <VerdictMark verdict={row.verdict} />

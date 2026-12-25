@@ -672,7 +672,7 @@ it("What grew compares with the scan that is picked, in its own order", async ()
   await screen.findByText("item-5");
   await userEvent.click(smart("What grew"));
   await screen.findByText("+3.0 KB");
-  screen.getByText("new");
+  screen.getByText("<10 MB");
   screen.getByText(/could not be saved.*The drive is full/);
   expect(screen.queryByLabelText("Sort by")).toBeNull();
   within(await openMenu("Sort")).getByRole("menuitemradio", { name: "Name" });
