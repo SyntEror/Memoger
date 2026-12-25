@@ -18,3 +18,4 @@ pub mod holding;
 pub mod remove;
 pub mod snapshot;
 pub mod leftovers;
+pub mod goal;

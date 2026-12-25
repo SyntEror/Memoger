@@ -328,13 +328,8 @@ fn list(index: &Index, q: &Query, now_s: i64) -> Answer {
             index.verdict(id) == *verdict && (node.parent == 0 || index.verdict(node.parent) != *verdict)
         }),
         Scope::Untouched { min_size, days } => {
-            let touched = touched(index, now_s - *days as i64 * 86_400);
-            topmost(index, q, text.as_deref(), &|id, node| {
-                !touched[id as usize]
-                    && (node.parent == 0 || touched[node.parent as usize])
-                    && node.kind() != NodeKind::Link
-                    && node.disk_size >= *min_size
-            })
+            let untouched = untouched(index, *min_size, *days, now_s);
+            topmost(index, q, text.as_deref(), &|id, _| untouched.binary_search(&NodeId(id)).is_ok())
         }
         Scope::Projects { idle_days } => {
             let mut all = projects(index, link_counts(index));
@@ -374,6 +369,21 @@ fn topmost(index: &Index, q: &Query, text: Option<&str>, chosen: &(dyn Fn(u32, &
         .collect();
     sort_items(index, &mut ids, q.sort, q.descending, &|id: NodeId| nodes[id.0 as usize].disk_size);
     Answer::Items(ids)
+}
+
+/// What `Scope::Untouched` lists before any filter, in scan order.
+pub(crate) fn untouched(index: &Index, min_size: u64, days: u32, now_s: i64) -> Vec<NodeId> {
+    let touched = touched(index, now_s - days as i64 * 86_400);
+    let nodes = index.nodes().iter().enumerate().skip(1);
+    nodes
+        .filter(|(id, node)| {
+            !touched[*id]
+                && (node.parent == 0 || touched[node.parent as usize])
+                && node.kind() != NodeKind::Link
+                && node.disk_size >= min_size
+        })
+        .map(|(id, _)| NodeId(id as u32))
+        .collect()
 }
 
 /// Per item: it, or anything in it, was created or changed after `cutoff_s`, must be kept, or
