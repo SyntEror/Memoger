@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "memoger"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "memoger-core",
  "serde",
@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "memoger-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rayon",
