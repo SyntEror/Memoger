@@ -291,4 +291,5 @@ which this Windows-only app does not use and does not keep.
 
 ## License
 
-No license has been chosen yet.
+Memoger is open source under the [MIT license](LICENSE). The software it is built with keeps
+its own licenses, listed in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).

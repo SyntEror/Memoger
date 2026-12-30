@@ -3,6 +3,7 @@ name = "memoger"
 version = "0.1.0"
 description = "See where every byte on the drive goes"
 edition = "2024"
+license = "MIT"
 
 [lib]
 # The `_lib` suffix keeps the library name from clashing with the binary on Windows.
