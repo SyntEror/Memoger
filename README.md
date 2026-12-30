@@ -13,7 +13,7 @@ item belongs to, and lets you go through the drive folder by folder in a list yo
 sort, group and filter.
 
 It was written for one person's own PC with a nearly full drive, not as a product. There
-is no installer, no account, no updater and no telemetry. It is meant to look and feel
+is no account, no updater and no telemetry. It is meant to look and feel
 like a polished paid app all the same.
 
 <p align="center">
@@ -24,6 +24,21 @@ like a polished paid app all the same.
 </p>
 
 <p align="center"><sub>The interface drawn with sample data. Every name and figure in this picture is made up.</sub></p>
+
+## Install
+
+Get the files from the [latest release](https://github.com/SyntEror/Memoger/releases/latest).
+You need Windows 11 and a drive formatted as NTFS.
+
+- **Installer:** download the file ending in `-setup.exe` and run it.
+- **Portable:** download `memoger.exe` and run it. Nothing to install.
+
+The files are not code-signed yet, so Windows SmartScreen may warn you. If you want to go
+on, choose "More info", then "Run anyway". Each release lists the SHA-256 of its files, so
+you can check what you downloaded.
+
+Run one copy of Memoger at a time. Start with one small item marked Safe, and put it back,
+before you remove a lot.
 
 ## What it does today
 
